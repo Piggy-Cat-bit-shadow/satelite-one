@@ -29,6 +29,12 @@ import java.net.NetworkInterface as JavaNetworkInterface
 import io.nekohasekai.libbox.NetworkInterface as LibboxNetworkInterface
 
 interface PlatformInterfaceWrapper : PlatformInterface {
+    // libbox 0.1.61 added underAppStore(): the platform interface now asks whether the host runs
+    // inside an app-store sandbox. Satelite is distributed as a GitHub APK, never through a store,
+    // so every service answers false. Without this the two Service classes no longer satisfy
+    // PlatformInterface and the release build stops at :app:compileDebugKotlin.
+    override fun underAppStore(): Boolean = false
+
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
     override fun autoDetectInterfaceControl(fd: Int) {
