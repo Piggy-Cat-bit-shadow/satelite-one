@@ -80,7 +80,7 @@ import com.interstellar.proxy.ui.components.glassSurface
 import com.interstellar.proxy.ui.components.pressableClick
 import com.interstellar.proxy.ui.theme.LocalInterstellarColors
 import com.interstellar.proxy.ui.theme.Motion
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.formatBytes
 
 /**
  * Core identity line: the fork this APK was built against plus the revision
@@ -354,9 +354,9 @@ fun DashboardPage(
             // as a measured zero.
             val traffic = trafficDisplay(running, speed.trafficAvailable)
             val live = traffic == TrafficDisplay.Live
-            val down = if (live) Libbox.formatBytes(speed.downlinkPerSecond) else "—"
-            val up = if (live) Libbox.formatBytes(speed.uplinkPerSecond) else "—"
-            val total = if (live) Libbox.formatBytes(speed.uplinkTotal + speed.downlinkTotal) else "—"
+            val down = if (live) formatBytes(speed.downlinkPerSecond) else "—"
+            val up = if (live) formatBytes(speed.uplinkPerSecond) else "—"
+            val total = if (live) formatBytes(speed.uplinkTotal + speed.downlinkTotal) else "—"
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -459,7 +459,7 @@ fun DashboardPage(
                     modifier = Modifier.weight(1f),
                 ) {
                     val memoryText =
-                        if (running) Libbox.formatBytes(runtime.memoryBytes) else "—"
+                        if (running) formatBytes(runtime.memoryBytes) else "—"
                     val goroutineText =
                         if (running) runtime.goroutines.toString() else "—"
                     Column {
@@ -513,7 +513,7 @@ fun DashboardPage(
                         }
                         Text(
                             if (totalBytes > 0) {
-                                stringResource(R.string.dash_sub_nodes_quota, pool, Libbox.formatBytes(used), Libbox.formatBytes(totalBytes))
+                                stringResource(R.string.dash_sub_nodes_quota, pool, formatBytes(used), formatBytes(totalBytes))
                             } else {
                                 stringResource(R.string.dash_sub_nodes, pool)
                             },

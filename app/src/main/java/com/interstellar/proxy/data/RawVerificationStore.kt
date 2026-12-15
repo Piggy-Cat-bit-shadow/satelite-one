@@ -14,7 +14,7 @@ import java.io.FileOutputStream
  *
  * A subscription's retained `.raw` file used to be trusted from two things that are not durable
  * identity: `subscriptions.json.configFormat == "singbox"` (written in a separate, unchecked step
- * from the raw bytes) and a fresh `Libbox.checkConfig` on whatever the file holds now. Neither can
+ * from the raw bytes) and a fresh `checkConfig` on whatever the file holds now. Neither can
  * tell "this is the body that was committed for this profile" from "this is a structurally valid
  * body that replaced it". On restart the raw could therefore be installed and started as the old
  * profile's configuration even though the commit that wrote it never finished, or a recovery that

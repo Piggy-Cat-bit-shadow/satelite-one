@@ -46,7 +46,6 @@ import com.interstellar.proxy.ui.components.GlassCard
 import com.interstellar.proxy.ui.components.pressableClick
 import com.interstellar.proxy.ui.localizedGroupName
 import com.interstellar.proxy.ui.theme.LocalInterstellarColors
-import io.nekohasekai.libbox.Libbox
 
 @Composable
 fun ConnectionsPage(viewModel: ConnectionsViewModel, appViewModel: AppViewModel) {

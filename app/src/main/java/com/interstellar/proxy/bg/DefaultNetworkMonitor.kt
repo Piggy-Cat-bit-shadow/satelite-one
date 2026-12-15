@@ -3,7 +3,7 @@ package com.interstellar.proxy.bg
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
-import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.InterfaceUpdateListenerRef
 import com.interstellar.proxy.InterstellarApplication
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +33,7 @@ object DefaultNetworkMonitor {
      * can only ever remove its own registration. See [InterfaceListenerRegistry] for the
      * handover failure a single mutable field produced.
      */
-    private val listeners = InterfaceListenerRegistry<InterfaceUpdateListener>()
+    private val listeners = InterfaceListenerRegistry<InterfaceUpdateListenerRef>()
 
     /**
      * Monotonic id of the newest network event, and the authority on which resolve loop
@@ -168,7 +168,7 @@ object DefaultNetworkMonitor {
      * environment first. Every later announcement repeats the same fingerprint, which the
      * core's `recomputeNetworkEnvironment` reports as "not changed" and ignores.
      */
-    fun addListener(listener: InterfaceUpdateListener) {
+    fun addListener(listener: InterfaceUpdateListenerRef) {
         listeners.add(listener)
         if (deliverKnownInterfaceNow(listener)) return
         checkDefaultInterfaceUpdate(defaultNetwork)
@@ -186,7 +186,7 @@ object DefaultNetworkMonitor {
      * @return true when the listener was told; false when there is no answer yet and the
      *   caller must fall back to the asynchronous path.
      */
-    private fun deliverKnownInterfaceNow(listener: InterfaceUpdateListener): Boolean {
+    private fun deliverKnownInterfaceNow(listener: InterfaceUpdateListenerRef): Boolean {
         val network = defaultNetwork ?: return false
         val resolved = resolveInterface(network) ?: return false
         // Claimed like every other event that publishes an answer, so a resolve still in
@@ -204,7 +204,7 @@ object DefaultNetworkMonitor {
      * actually passed is removed, so a core finishing its teardown cannot unsubscribe a
      * newer core that has already taken over.
      */
-    fun removeListener(listener: InterfaceUpdateListener) {
+    fun removeListener(listener: InterfaceUpdateListenerRef) {
         listeners.remove(listener)
     }
 

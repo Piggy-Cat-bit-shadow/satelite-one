@@ -8,8 +8,9 @@ import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import androidx.core.content.getSystemService
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.SetupOptions
+import io.nekohasekai.libbox.setLocale
+import io.nekohasekai.libbox.setup
 import com.interstellar.proxy.ktx.wrapAppLocale
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +38,7 @@ class InterstellarApplication : Application() {
         }
 
         runCatching {
-            Libbox.setLocale(Locale.getDefault().toLanguageTag())
+            setLocale(Locale.getDefault().toLanguageTag())
         }
 
         val baseDir = filesDir
@@ -89,13 +90,25 @@ class InterstellarApplication : Application() {
     }
 
     private fun setupLibbox(baseDir: java.io.File, workingDir: java.io.File, tempDir: java.io.File) {
-        Libbox.setup(
-            SetupOptions().also {
-                it.basePath = baseDir.path
-                it.workingPath = workingDir.path
-                it.tempPath = tempDir.path
-                it.logMaxLines = 3000
-            },
+        setup(
+            SetupOptions(
+                basePath = baseDir.path,
+                workingPath = workingDir.path,
+                tempPath = tempDir.path,
+                fixAndroidStack = false,
+                commandServerListenPort = 0,
+                commandServerSecret = "",
+                logMaxLines = 3000,
+                debug = false,
+                crashReportSource = "",
+                appVersion = "",
+                appMarketingVersion = "",
+                oomKillerEnabled = false,
+                oomKillerDisabled = false,
+                oomMemoryLimit = 0,
+                powerReportEnabled = false,
+                platformMetadata = "",
+            ),
         )
     }
 

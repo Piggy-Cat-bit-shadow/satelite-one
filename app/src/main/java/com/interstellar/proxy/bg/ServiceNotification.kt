@@ -13,7 +13,7 @@ import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.MutableLiveData
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.formatBytes
 import io.nekohasekai.libbox.StatusMessage
 import com.interstellar.proxy.MainActivity
 import com.interstellar.proxy.R
@@ -299,7 +299,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
     private fun updateTraffic(token: Int, upPerSecond: Long, downPerSecond: Long) {
         if (!Settings.dynamicNotification || !checkPermission()) return
         val content =
-            Libbox.formatBytes(upPerSecond) + "/s ↑\t" + Libbox.formatBytes(downPerSecond) + "/s ↓"
+            formatBytes(upPerSecond) + "/s ↑\t" + formatBytes(downPerSecond) + "/s ↓"
         // The gate makes the check and the post one indivisible step: close() flips the
         // generation inside the same lock, so this either posts entirely before close
         // (and close's own cancel removes it) or does nothing at all. That is what

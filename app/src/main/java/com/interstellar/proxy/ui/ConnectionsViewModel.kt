@@ -6,8 +6,10 @@ import androidx.lifecycle.viewModelScope
 import com.interstellar.proxy.utils.CommandClient
 import com.interstellar.proxy.utils.CommandTarget
 import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.ConnectionSortByDate
+import io.nekohasekai.libbox.ConnectionStateAll
 import io.nekohasekai.libbox.Connections
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.newConnections
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -65,6 +67,7 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
 
     @Volatile
     private var store: Connections? = null
+    private val storeLock = Any()
 
     @Volatile
     private var client: CommandClient? = null
@@ -85,8 +88,8 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun startSession() {
         val generation = gate.start()
-        val newStore = Libbox.newConnections()
-        store = newStore
+        val newStore = checkNotNull(newConnections())
+        synchronized(storeLock) { store = newStore }
         val newClient = CommandClient(
             viewModelScope,
             CommandClient.ConnectionType.Connections,
@@ -135,7 +138,11 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
         pollJob = null
         client?.disconnect()
         client = null
-        store = null
+        val closingStore = synchronized(storeLock) {
+            val current = store
+            store = null
+            current
+        }
         // `_connected` is cleared inside gate.stop() below, together with the list, so
         // an in-flight callback cannot squeeze a stale value in between the two.
         // Then invalidate and drop the snapshot as ONE step. The generation bump and
@@ -147,38 +154,42 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
         // ActiveConnection rows alive while it is closed is exactly the background
         // work this class exists to avoid.
         gate.stop()
+        closingStore?.close()
     }
 
     private suspend fun publish(generation: Int, store: Connections, events: ConnectionEvents) =
         withContext(Dispatchers.Default) {
             if (!isCurrent(generation)) return@withContext
-            store.applyEvents(events)
-            store.filterState(Libbox.ConnectionStateAll.toInt())
-            val list = mutableListOf<ActiveConnection>()
-            val iterator = store.iterator()
-            while (iterator.hasNext()) {
-                val c = iterator.next()
-                list.add(
-                    ActiveConnection(
-                        id = c.id,
-                        domain = c.domain.ifBlank { c.destination },
-                        destination = c.destination,
-                        network = c.network,
-                        protocol = c.protocol,
-                        rule = c.rule,
-                        chains = buildList {
-                            val it = c.chain()
-                            while (it.hasNext()) add(it.next())
-                        },
-                        createdAt = c.createdAt,
-                        uplink = c.uplinkTotal,
-                        downlink = c.downlinkTotal,
-                        closed = c.closedAt > 0,
-                    ),
-                )
-            }
-            list.sortWith(compareBy({ !it.closed }, { -it.createdAt }))
-            gate.commit(generation, list)
+            val list = synchronized(storeLock) {
+                if (!isCurrent(generation) || this@ConnectionsViewModel.store !== store) {
+                    null
+                } else {
+                    store.applyEvents(events)
+                    val page = store.query(
+                        ConnectionStateAll.toInt(),
+                        ConnectionSortByDate.toInt(),
+                        "",
+                        0,
+                    )
+                    page.items.map { c ->
+                        ActiveConnection(
+                            id = c.id,
+                            domain = c.domain.ifBlank { c.destination },
+                            destination = c.destination,
+                            network = c.network,
+                            protocol = c.protocol,
+                            rule = c.rule,
+                            chains = c.chain,
+                            createdAt = c.createdAt,
+                            uplink = c.uplinkTotal,
+                            downlink = c.downlinkTotal,
+                            closed = c.closedAt > 0,
+                        )
+                    }
+                }
+            } ?: return@withContext
+            val sorted = list.sortedWith(compareBy({ !it.closed }, { -it.createdAt }))
+            gate.commit(generation, sorted)
         }
 
     fun closeConnection(id: String) {

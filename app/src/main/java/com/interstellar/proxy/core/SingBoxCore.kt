@@ -2,14 +2,14 @@ package com.interstellar.proxy.core
 
 import android.util.Log
 import com.interstellar.proxy.InterstellarApplication
-import com.interstellar.proxy.ktx.StringArray
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.PlatformEvents
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.SystemProxyStatus
+import io.nekohasekai.libbox.newCommandServer
+import io.nekohasekai.libbox.newPlatformEvents
 
 /**
  * The sing-box in-process engine. libbox.aar is built from
@@ -34,7 +34,7 @@ class SingBoxCore(
     private var platformEvents: PlatformEvents? = null
 
     override suspend fun startup() {
-        val server = CommandServer(this, platformInterface)
+        val server = checkNotNull(newCommandServer(this, platformInterface))
         // Staged ownership: publish the reference BEFORE start() can fail part-way. The
         // previous order assigned `commandServer` only after a successful start(), so a
         // throw from inside start() left a half-started CommandServer (and its socket)
@@ -45,7 +45,7 @@ class SingBoxCore(
         server.start()
         // A failure here leaves the server running but no bridge. That is a consistent
         // state: shutdown() closes the server, and no caller ever saw a fact bridge.
-        platformEvents = Libbox.newPlatformEvents(server)
+        platformEvents = checkNotNull(newPlatformEvents(server))
     }
 
     override suspend fun applyConfig(config: String, overrides: CoreOverrides) {
@@ -86,7 +86,7 @@ class SingBoxCore(
         // already failed once and cannot keep it reachable from a dead generation.
         val events = platformEvents ?: return
         platformEvents = null
-        closeReportingFailure("platformEvents.close") { events.close() }
+        closeReportingFailure("platformEvents.close") { events.goClose() }
     }
 
     override suspend fun shutdown() {
@@ -116,7 +116,7 @@ class SingBoxCore(
                 server.setError("android: close service: ${error.message}")
             }
         }
-        closeReportingFailure("server.close") { server.close() }
+        closeReportingFailure("server.close") { server.use { it.goClose() } }
     }
 
     // ---- CommandServerHandler → CoreHost ----
@@ -125,13 +125,10 @@ class SingBoxCore(
 
     override fun serviceReload() = host.onCoreRequestReload()
 
-    override fun getSystemProxyStatus(): SystemProxyStatus? =
-        host.systemProxyState()?.let { state ->
-            SystemProxyStatus().apply {
-                available = state.available
-                enabled = state.enabled
-            }
-        }
+    override fun getSystemProxyStatus(): SystemProxyStatus {
+        val state = host.systemProxyState() ?: return SystemProxyStatus(available = false, enabled = false)
+        return SystemProxyStatus(available = state.available, enabled = state.enabled)
+    }
 
     override fun setSystemProxyEnabled(isEnabled: Boolean) = host.onSetSystemProxy(isEnabled)
 
@@ -142,22 +139,33 @@ class SingBoxCore(
         }.start()
     }
 
-    override fun writeDebugMessage(message: String?) {
-        Log.d("interstellar", message!!)
+    override fun writeDebugMessage(message: String) {
+        Log.d("interstellar", message)
     }
 
     override fun connectSSHAgent(): Int = -1
 }
 
-private fun CoreOverrides.toOverrideOptions() =
-    OverrideOptions().apply {
-        autoRedirect = this@toOverrideOptions.autoRedirect
-        if (perAppEnabled) {
-            val selfPackage = InterstellarApplication.application.packageName
-            if (perAppInclude) {
-                includePackage = StringArray((perAppPackages + selfPackage).iterator())
-            } else {
-                excludePackage = StringArray((perAppPackages - selfPackage).iterator())
-            }
+private fun CoreOverrides.toOverrideOptions(): OverrideOptions {
+    val includePackage: List<String>
+    val excludePackage: List<String>
+    if (perAppEnabled) {
+        val selfPackage = InterstellarApplication.application.packageName
+        if (perAppInclude) {
+            includePackage = (perAppPackages + selfPackage).toList()
+            excludePackage = emptyList()
+        } else {
+            includePackage = emptyList()
+            excludePackage = (perAppPackages - selfPackage).toList()
         }
+    } else {
+        includePackage = emptyList()
+        excludePackage = emptyList()
     }
+    return OverrideOptions(
+        autoRedirect = autoRedirect,
+        includePackage = includePackage,
+        excludePackage = excludePackage,
+        loopbackAddress = emptyList(),
+    )
+}

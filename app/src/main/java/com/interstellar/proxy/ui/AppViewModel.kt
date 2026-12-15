@@ -30,9 +30,9 @@ import com.interstellar.proxy.data.config.parseStaticGroups
 import com.interstellar.proxy.data.model.RoutingMode
 import com.interstellar.proxy.data.net.SubscriptionFetcher
 import com.interstellar.proxy.data.subscription.SubscriptionParser
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.OutboundGroup
 import io.nekohasekai.libbox.StatusMessage
+import io.nekohasekai.libbox.formatBytes
 import com.interstellar.proxy.core.CoreGroup
 import com.interstellar.proxy.core.CoreGroupItem
 import com.interstellar.proxy.core.UrlTestResult
@@ -104,7 +104,7 @@ fun trafficDisplay(running: Boolean, trafficAvailable: Boolean): TrafficDisplay 
 fun bytesOrUnknown(
     value: Long,
     trafficAvailable: Boolean,
-    format: (Long) -> String = { io.nekohasekai.libbox.Libbox.formatBytes(it) },
+    format: (Long) -> String = { formatBytes(it) },
 ): String = if (trafficAvailable) format(value) else "—"
 
 /**
@@ -769,16 +769,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** libbox group snapshot → neutral CoreGroup. */
     private fun convertGroup(group: OutboundGroup): CoreGroup {
-        val iterator = group.items
-        val items = mutableListOf<CoreGroupItem>()
-        while (iterator.hasNext()) {
-            val item = iterator.next()
-            items.add(CoreGroupItem(item.tag, item.type, item.urlTestDelay, item.urlTestTime))
+        val items = group.items.map { item ->
+            CoreGroupItem(item.tag, item.type, item.urlTestDelay, item.urlTestTime)
         }
         return CoreGroup(
             tag = group.tag,
             type = group.type,
-            selected = group.selected?.takeIf { it.isNotBlank() },
+            selected = group.selected.takeIf { it.isNotBlank() },
             items = items,
         )
     }
@@ -1498,7 +1495,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshProvidersNow(timeoutMilliseconds: Long = 30_000): ProviderRefreshSummary? {
         if (_status.value != Status.Started) return null
         return runCatching {
-            val raw = CommandTarget.standaloneClient().refreshRemoteProviders("", timeoutMilliseconds).value
+            val raw = CommandTarget.standaloneClient().refreshRemoteProviders("", timeoutMilliseconds)
             // The raw summary is the only record of what the kernel actually decided (statuses,
             // pending tags, restartRequired); it is kept for diagnostics on the app's log page.
             com.interstellar.proxy.core.AppLog.log("provider", "refresh result: $raw")
@@ -1757,7 +1754,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val document = box?.value ?: ""
+            val document = box
             val readBack = runCatching {
                 selectionJson.decodeFromString<SelectOutboundReadBack>(document)
             }.getOrNull()

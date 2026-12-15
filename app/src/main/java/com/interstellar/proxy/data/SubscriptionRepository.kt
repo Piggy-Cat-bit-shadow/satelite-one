@@ -3,7 +3,7 @@ package com.interstellar.proxy.data
 import com.interstellar.proxy.InterstellarApplication
 import com.interstellar.proxy.data.config.MinimalConfigBuilder
 import com.interstellar.proxy.data.model.ProxyNode
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.checkConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -273,7 +273,7 @@ object SubscriptionRepository {
     /**
      * Decides whether a downloaded body may replace the subscription's retained body.
      *
-     * The candidate is validated with the same `Libbox.checkConfig` the apply path uses, BEFORE it
+ * The candidate is validated with the same `checkConfig` the apply path uses, BEFORE it
      * touches the disk. A refused candidate must not overwrite the body of a subscription that has
      * one: the previous body is that subscription's last good config, and replacing it with a body
      * the core refuses is what left the next start with nothing to fall back to. A body that is not
@@ -312,7 +312,7 @@ object SubscriptionRepository {
             }
 
             com.interstellar.proxy.data.subscription.RawConfigCommitPolicy.Decision.SINGBOX -> {
-                val failure = runCatching { Libbox.checkConfig(body) }.exceptionOrNull()
+                val failure = runCatching { checkConfig(body) }.exceptionOrNull()
                 if (failure != null) {
                     android.util.Log.e(TAG, "refusing fetched raw body: ${failure.message}")
                     return@synchronized BodyCommit.Refused(str(com.interstellar.proxy.R.string.repo_raw_check_failed, failure.message ?: ""))
@@ -683,7 +683,7 @@ object SubscriptionRepository {
         )
         val content = MinimalConfigBuilder.build(nodes, opts)
         return try {
-            Libbox.checkConfig(content)
+            checkConfig(content)
             lastConfigError = null
             if (commit) ConfigStore.writeActiveConfig(content, activeSub?.id ?: activeId.takeIf { it.isNotBlank() }, verified = true)
             ActiveConfigBuild(content, activeSub?.id ?: activeId.takeIf { it.isNotBlank() }, null, raw = false)
@@ -736,7 +736,7 @@ object SubscriptionRepository {
             return RawApply.Refused(str(com.interstellar.proxy.R.string.repo_raw_unverified))
         }
         return try {
-            Libbox.checkConfig(raw)
+            checkConfig(raw)
             RawApply.Applied(raw)
         } catch (e: Exception) {
             android.util.Log.e(TAG, "raw config check failed: ${e.message}", e)

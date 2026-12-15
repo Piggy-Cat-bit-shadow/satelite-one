@@ -62,7 +62,7 @@ import com.interstellar.proxy.ui.components.iosPressable
 import com.interstellar.proxy.ui.components.pressableClick
 import com.interstellar.proxy.ui.theme.LocalInterstellarColors
 import com.interstellar.proxy.ui.theme.Motion
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.formatBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -346,7 +346,7 @@ private fun SubscriptionCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (sub.totalBytes > 0) {
-                    "${Libbox.formatBytes(used)} / ${Libbox.formatBytes(sub.totalBytes)}"
+                    "${formatBytes(used)} / ${formatBytes(sub.totalBytes)}"
                 } else {
                     expireText ?: " "
                 },

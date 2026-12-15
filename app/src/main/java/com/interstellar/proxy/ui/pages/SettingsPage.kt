@@ -75,7 +75,7 @@ enum class SettingsSubPage { Settings, PerApp, Connections, Logs }
  */
 @Composable
 private fun coreRuntimeVersion(): String {
-    val version = runCatching { io.nekohasekai.libbox.Libbox.version() }
+    val version = runCatching { io.nekohasekai.libbox.version() }
         .getOrNull()?.takeIf { it.isNotBlank() && it != "unknown" }
     return version ?: BuildConfig.CORE_VERSION
 }

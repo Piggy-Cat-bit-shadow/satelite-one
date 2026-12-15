@@ -1,13 +1,13 @@
 package com.interstellar.proxy.bg
 
-import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.InterfaceUpdateListenerRef
 
 /**
  * Which core currently owns the default-interface listener.
  *
  * ## The bug this exists for
  *
- * libbox hands the platform an [InterfaceUpdateListener] through
+ * libbox hands the platform an [InterfaceUpdateListenerRef] through
  * `PlatformInterface.startDefaultInterfaceMonitor(listener)` and takes it away through
  * `closeDefaultInterfaceMonitor(listener)`. The Android side stored that in ONE mutable
  * field on a process-wide object and answered both calls with
@@ -27,8 +27,8 @@ import io.nekohasekai.libbox.InterfaceUpdateListener
  *
  * ## Why identity rather than equality
  *
- * [InterfaceUpdateListener] is a gomobile-generated interface; its implementations do not
- * override `equals`/`hashCode`, so equality is already identity for them today. Relying on
+ * [InterfaceUpdateListenerRef] is a sing-ffi value handle; equality is identity for it today.
+ * Relying on
  * that implicitly would be a trap for a future implementation that does override them —
  * two distinct cores' listeners that happened to compare equal would then be able to
  * remove each other. The list is scanned with `===` so the guarantee is in the code, not

@@ -1,6 +1,6 @@
 package com.interstellar.proxy.utils
 
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.newStandaloneCommandClient
 
 /**
  * Entry point for one-shot command calls (select outbound, url test, ...).
@@ -8,5 +8,5 @@ import io.nekohasekai.libbox.Libbox
  */
 object CommandTarget {
     fun standaloneClient(): io.nekohasekai.libbox.CommandClient =
-        Libbox.newStandaloneCommandClient()
+        checkNotNull(newStandaloneCommandClient())
 }
