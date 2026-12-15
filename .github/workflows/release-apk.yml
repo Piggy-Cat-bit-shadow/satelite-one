@@ -259,8 +259,12 @@ jobs:
             echo "::error::kernel release/JIEJIE_VERSION ${CORE_VERSION} != app version.properties versionName ${APP_VERSION}; build_libbox embeds the kernel version" >&2
             exit 1
           fi
-          # build_libbox now derives version from release/JIEJIE_VERSION and commit from
-          # the checked-out revision; no version/commit environment override is used.
+          # build_libbox resolves the version from release/JIEJIE_VERSION and the commit
+          # from the checked-out revision. CI's kernel checkout is a shallow, tagless
+          # clone, so inject the kernel-declared identity into the builder explicitly;
+          # without it git describe falls back to the short commit instead of 0.1.63.
+          export SING_BOX_BUILD_VERSION="$CORE_VERSION"
+          export SING_BOX_BUILD_COMMIT="${CORE_SHA}"
           # Each target build overwrites _libbox_build/libbox.aar, so keep the arm64
           # artifact before building x86_64, then merge both provenance-checked AARs.
           ARM_DIR="$(mktemp -d)"
