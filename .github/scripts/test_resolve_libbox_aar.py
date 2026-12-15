@@ -5,8 +5,8 @@ Background: both CI workflows used to do
 
     cp libbox.aar "${GITHUB_WORKSPACE}/app/libs/libbox.aar"
 
-while the current `cmd/internal/build_libbox` writes the AAR to an isolated gomobile
-work directory (`<root>/_libbox_build/libbox.aar`). The release workflow was fixed
+while the current `cmd/internal/build_libbox` writes the AAR to an isolated sing-ffi
+build work directory (`<root>/_libbox_build/libbox.aar`). The release workflow was fixed
 first; android-ci.yml kept the stale assumption, so the same defect existed twice. Both
 now call one resolver, and this file is what keeps the resolver honest: a path rule that
 is only ever pointed at a working checkout has never been shown to reject anything.
@@ -37,6 +37,7 @@ PROVENANCE_GATE = os.path.join(HERE, "check_core_provenance.py")
 
 CORE_SHA = "a267e99e0bf1811dc975b013e2e8d7a15ab40d23"
 OTHER_SHA = "1965bbf351710b86722838ae61a91b62c97d29de"
+CORE_VERSION = "0.1.63"
 SHIPPING_ABIS = ("arm64-v8a", "x86_64")
 
 failures = []
@@ -73,7 +74,15 @@ def run_resolver(root):
 
 def run_provenance_gate(aar, provenance, expected):
     proc = subprocess.run(
-        [sys.executable, PROVENANCE_GATE, aar, provenance, expected],
+        [
+            sys.executable,
+            PROVENANCE_GATE,
+            aar,
+            provenance,
+            expected,
+            "--expected-version",
+            CORE_VERSION,
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -82,8 +91,10 @@ def run_provenance_gate(aar, provenance, expected):
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
-def make_aar(path, abis=SHIPPING_ABIS, payload=CORE_SHA.encode()):
+def make_aar(path, abis=SHIPPING_ABIS, payload=None):
     """A real zip, because the provenance gate opens the AAR and looks inside it."""
+    if payload is None:
+        payload = b"commit=" + CORE_SHA.encode() + b"\x00version=" + CORE_VERSION.encode()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("AndroidManifest.xml", "<manifest/>")
@@ -95,7 +106,7 @@ def make_aar(path, abis=SHIPPING_ABIS, payload=CORE_SHA.encode()):
     return path
 
 
-def write_provenance(path, commit=CORE_SHA, version=CORE_SHA):
+def write_provenance(path, commit=CORE_SHA, version=CORE_VERSION):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(f"commit={commit}\nversion={version}\ntags.android-main=x\n")
@@ -141,8 +152,14 @@ def case_3_missing():
 def case_3b_ambiguous():
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.join(tmp, "sing-box")
-        make_aar(os.path.join(root, "_libbox_build", "libbox.aar"), payload=CORE_SHA.encode())
-        make_aar(os.path.join(root, "libbox.aar"), payload=OTHER_SHA.encode())
+        make_aar(
+            os.path.join(root, "_libbox_build", "libbox.aar"),
+            payload=b"commit=" + CORE_SHA.encode() + b"\x00version=" + CORE_VERSION.encode(),
+        )
+        make_aar(
+            os.path.join(root, "libbox.aar"),
+            payload=b"commit=" + OTHER_SHA.encode() + b"\x00version=" + CORE_VERSION.encode(),
+        )
         code, out, err = run_resolver(root)
         check(code != 0, "CASE 3b two DIFFERENT candidates FAIL (ambiguous, not a preference)")
         check(out == "", "CASE 3b prints no path when ambiguous")

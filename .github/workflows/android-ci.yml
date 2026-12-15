@@ -56,7 +56,11 @@ env:
   # sing-box 的 cmd/internal/build_shared/sdk.go 固定使用这个 NDK，并在
   # checkJavaVersion() 里硬性要求 openjdk 17。
   NDK_VERSION: 28.0.13004108
-  GOMOBILE_VERSION: v0.1.12
+  # sing-ffi 用 kotlinc 编译生成的 Kotlin 绑定进 AAR classes.jar，编译器版本和
+  # 分发 zip 的校验和都是产物身份的一部分，必须固定而不是跟随 runner。
+  KOTLIN_VERSION: '2.4.10'
+  KOTLIN_ARCHIVE: kotlin-compiler-2.4.10.zip
+  KOTLIN_COMPILER_SHA256: '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d'
   # 工具链只有一个权威来源：GO_VERSION + setup-go，不允许核心 go.mod 的
   # toolchain 行在 runner 上静默触发另一版本下载。
   GOTOOLCHAIN: local
@@ -156,32 +160,40 @@ jobs:
       - name: Ensure app/libs exists
         run: mkdir -p app/libs
 
-      # gomobile 只打印 “failed: exit status 1”，内部 go build 的编译/链接 stderr 会丢失。
-      # 在 PATH 前置一个 go 包装器，把 stderr 同时写到日志；构建失败时由下一步展示。
-      - name: Install a go wrapper that keeps gomobile's build stderr
-        env:
-          GOMOBILE_GO_STDERR_LOG: ${{ runner.temp }}/gomobile-go-stderr.log
+      # The Go tool comes from go.mod's `tool github.com/sagernet/sing-ffi/cmd/sing-ffi`;
+      # sing-ffi invokes `kotlinc` from PATH to compile the generated Kotlin binding into
+      # classes.jar, so pin the official archive by SHA-256 and assert the installed version.
+      - name: Install pinned Kotlin compiler
         run: |
           set -euo pipefail
-          REAL_GO="$(command -v go)"
-          WRAP="${RUNNER_TEMP}/go-wrap"
-          mkdir -p "${WRAP}"
-          {
-            printf '#!/bin/bash\n'
-            printf 'LOG="${GOMOBILE_GO_STDERR_LOG:-/dev/null}"\n'
-            printf '"%s" "$@" 2> >(tee -a "${LOG}" >&2)\n' "${REAL_GO}"
-          } > "${WRAP}/go"
-          chmod +x "${WRAP}/go"
-          echo "${WRAP}" >> "${GITHUB_PATH}"
+          DEST="${RUNNER_TOOL_CACHE:-$HOME/.local/share}/kotlin-${KOTLIN_VERSION}"
+          ARCHIVE="${RUNNER_TEMP}/${KOTLIN_ARCHIVE}"
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/${KOTLIN_ARCHIVE}" -o "$ARCHIVE"
+          echo "${KOTLIN_COMPILER_SHA256}  ${ARCHIVE}" | sha256sum --check
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          unzip -q "$ARCHIVE" -d "$DEST"
+          echo "${DEST}/kotlinc/bin" >> "$GITHUB_PATH"
+          export PATH="${DEST}/kotlinc/bin:${PATH}"
+          reported="$(kotlinc -version 2>&1 | head -1 || true)"
+          case "$reported" in
+            *"kotlinc-jvm ${KOTLIN_VERSION}"*) ;;
+            *)
+              echo "::error::installed kotlinc reports '${reported}', expected kotlinc-jvm ${KOTLIN_VERSION}" >&2
+              exit 1
+              ;;
+          esac
+          echo "PASS: Kotlin ${KOTLIN_VERSION} installed with pinned SHA-256: ${reported}"
 
-      # sing-box v1.14 起移除了 `make lib_android`，改用 cmd/internal/build_libbox，
-      # 产出 libbox.aar + libbox-legacy.aar(API 21)，本 app minSdk 24 只需前者。
+      # sing-box v1.14 起移除了 `make lib_android`，改用 cmd/internal/build_libbox。
+      # 新 sing-ffi 构建器每次只产出一个 target 的 _libbox_build/libbox.aar（会覆盖前一次），
+      # 而 Satelite 的 APK 分包与 provenance 门禁要求 app/libs/libbox.aar 同时含
+      # arm64-v8a 和 x86_64 的 jni/<abi>/libbox.so，所以按 target 构建两次并 fail-closed 合并。
       - name: Build libbox.aar from ${{ env.CORE_REPO }}@${{ env.CORE_BRANCH }}
         if: steps.libbox.outputs.cache-hit != 'true'
         env:
           CORE_SHA: ${{ steps.core.outputs.sha }}
           CRONET_LIB_VERSION: ${{ inputs.cronet_lib_version }}
-          GOMOBILE_GO_STDERR_LOG: ${{ runner.temp }}/gomobile-go-stderr.log
         run: |
           set -euo pipefail
           git init -q /tmp/sing-box
@@ -203,44 +215,34 @@ jobs:
             grep -c 'cronet-go/lib/.* => ' go.mod
             go list -m all | grep 'cronet-go/lib/android_arm'
           fi
-          go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
-          go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
-          # Bake the resolved SHA in as BOTH the version string and the recorded
-          # revision so the packaged binary is self-describing.
-          SING_BOX_BUILD_VERSION="${CORE_SHA}" \
-          SING_BOX_BUILD_COMMIT="${CORE_SHA}" \
-            go run ./cmd/internal/build_libbox -target android
-          # build_libbox names its output by ABSOLUTE path inside an isolated gomobile
-          # work directory, so the AAR is not in the module root this step `cd`-ed into.
-          # A bare `cp libbox.aar` here was the same defect the release workflow already
-          # had to fix; the rule now lives in one script both workflows call, so the dev
-          # path and the release path cannot drift apart again.
-          AAR="$(bash "${GITHUB_WORKSPACE}/.github/scripts/resolve_libbox_aar.sh" "$PWD")"
-          cp "$AAR" "${GITHUB_WORKSPACE}/app/libs/libbox.aar"
-          cp libbox.provenance "${GITHUB_WORKSPACE}/app/libs/libbox.provenance"
-          ls -la "${GITHUB_WORKSPACE}/app/libs/"
-
-      - name: Show the gomobile go build stderr if the AAR build failed
-        if: failure()
-        env:
-          GOMOBILE_GO_STDERR_LOG: ${{ runner.temp }}/gomobile-go-stderr.log
-        run: |
-          LOG="${GOMOBILE_GO_STDERR_LOG:-}"
-          if [ -n "${LOG}" ] && [ -f "${LOG}" ]; then
-            echo "::group::gomobile go build stderr"
-            tail -n 300 "${LOG}"
-            echo "::endgroup::"
-          else
-            echo "no gomobile go build stderr was captured"
+          APP_VERSION="$(grep '^versionName=' "${GITHUB_WORKSPACE}/version.properties" | cut -d= -f2 | tr -d ' \r')"
+          CORE_VERSION="$(cat release/JIEJIE_VERSION | tr -d ' \r')"
+          if [ "$CORE_VERSION" != "$APP_VERSION" ]; then
+            echo "::error::kernel release/JIEJIE_VERSION ${CORE_VERSION} != app version.properties versionName ${APP_VERSION}; build_libbox embeds the kernel version" >&2
+            exit 1
           fi
-
-      - name: Upload the gomobile go build stderr
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gomobile-go-stderr-${{ github.run_id }}
-          path: ${{ runner.temp }}/gomobile-go-stderr.log
-          if-no-files-found: warn
+          # build_libbox now derives version from release/JIEJIE_VERSION and commit from
+          # the checked-out revision; no version/commit environment override is used.
+          # Each target build overwrites _libbox_build/libbox.aar, so keep the arm64
+          # artifact before building x86_64, then merge both provenance-checked AARs.
+          ARM_DIR="$(mktemp -d)"
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64 -android-variant main
+          ARM_AAR="$(bash "${GITHUB_WORKSPACE}/.github/scripts/resolve_libbox_aar.sh" "$PWD")"
+          cp "$ARM_AAR" "$ARM_DIR/libbox-arm64.aar"
+          cp libbox.provenance "$ARM_DIR/libbox-arm64.provenance"
+          go run ./cmd/internal/build_libbox -target android -platform android/amd64 -android-variant main
+          X86_AAR="$(bash "${GITHUB_WORKSPACE}/.github/scripts/resolve_libbox_aar.sh" "$PWD")"
+          cp "$X86_AAR" "$ARM_DIR/libbox-x86_64.aar"
+          cp libbox.provenance "$ARM_DIR/libbox-x86_64.provenance"
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/merge_libbox_aar.py" \
+            --arm64-aar "$ARM_DIR/libbox-arm64.aar" \
+            --arm64-provenance "$ARM_DIR/libbox-arm64.provenance" \
+            --x86_64-aar "$ARM_DIR/libbox-x86_64.aar" \
+            --x86_64-provenance "$ARM_DIR/libbox-x86_64.provenance" \
+            --output-aar "${GITHUB_WORKSPACE}/app/libs/libbox.aar" \
+            --output-provenance "${GITHUB_WORKSPACE}/app/libs/libbox.provenance"
+          rm -rf "$ARM_DIR"
+          ls -la "${GITHUB_WORKSPACE}/app/libs/"
 
       # The gate that catches "this AAR is not from the revision we think" must itself
       # be shown to reject; see the negative cases in that script.
@@ -261,10 +263,17 @@ jobs:
       - name: libbox.aar resolver checks
         run: python3 .github/scripts/test_resolve_libbox_aar.py
 
-      # What this proves: the AAR matches the revision THIS RUN resolved from
-      # CORE_BRANCH=testing. It is deliberately NOT evidence about the revision pinned in
-      # version.properties - a green dev run says nothing about the release combination.
-      # Only release-apk.yml (which resolves the pin) can attest to that.
+      # The two per-target AARs are merged into Satelite's single two-ABI AAR; its
+      # identity/tag/engine rejection cases must be exercised on every run too.
+      - name: libbox.aar merge checks
+        run: python3 .github/scripts/test_merge_libbox_aar.py
+
+      # What this proves: the AAR's provenance commit matches the revision THIS RUN
+      # resolved from CORE_BRANCH=testing, and its product version matches
+      # version.properties versionName (which build_libbox derives from the kernel's
+      # release/JIEJIE_VERSION). It is deliberately NOT evidence about the commit pinned
+      # in version.properties - only release-apk.yml (which resolves the pin) can attest
+      # to that combination.
       #
       # Cache hits skip the build, so verify the artifact against the resolved
       # revision on every run, not only when it was just compiled.

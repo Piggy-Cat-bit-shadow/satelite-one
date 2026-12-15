@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert that app/libs/libbox.aar really was built from the advertised core revision.
+"""Assert that app/libs/libbox.aar really was built from the advertised core revision/version.
 
 This is the CI twin of the Gradle `verifyCoreProvenance` task. It exists because
 the app once advertised a core commit it did not contain: CORE_COMMIT was derived
@@ -9,11 +9,15 @@ the APK.
 
 Two independent facts are checked:
 
-  1. app/libs/libbox.provenance (written by build_libbox) records the revision the
-     core build used.
-  2. The packaged libbox.so actually contains that revision as a string.
+  1. app/libs/libbox.provenance (written by build_libbox) records the revision and
+     product version the core build used.
+  2. The packaged libbox.so actually contains that revision and version as strings.
 
-Both must equal the revision this build intends to ship.
+Both the revision and the product version must equal what this build intends to
+ship. Since the sing-ffi migration the wrapper takes the version from the kernel's
+`release/JIEJIE_VERSION` and the revision from the checked-out commit; the expected product version is the app's
+`versionName` in version.properties, while the expected revision remains the full
+40-char coreCommit passed on the command line.
 
 A third fact was added after this gate was found to be satisfiable by an AAR that could
 not build the APKs it was supposed to: EVERY ABI this app ships must have its own
@@ -25,7 +29,12 @@ APK passed every gate.
 
 Usage:
     check_core_provenance.py <libbox.aar> <libbox.provenance> <expected-sha>
+                             [--expected-version VERSION]
+                             [--version-properties version.properties]
                              [--abis arm64-v8a,x86_64]
+
+`--expected-version` defaults to the `versionName=` entry in
+`--version-properties` (default: ./version.properties).
 
 Exit status is 0 only when every check passes.
 """
@@ -34,7 +43,8 @@ import os
 import sys
 import zipfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 from _zipcontent import aar_engine_abis, aar_engine_digest  # noqa: E402
 
@@ -63,6 +73,23 @@ def read_provenance(path: str) -> dict:
     return fields
 
 
+def read_version_name(path: str) -> str:
+    if not os.path.isfile(path):
+        fail(f"missing version.properties: {path} (needed for the expected core version)")
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == "versionName":
+                version = value.strip()
+                if version:
+                    return version
+                fail(f"version.properties has an empty versionName: {path}")
+    fail(f"version.properties has no versionName= entry: {path}")
+
+
 def aar_contains(aar_path: str, needle: bytes) -> bool:
     """True when any packaged libbox.so contains `needle`."""
     if not os.path.isfile(aar_path):
@@ -87,11 +114,23 @@ def aar_contains(aar_path: str, needle: bytes) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Prove the AAR carries the advertised core revision, for every shipping ABI.",
+        description="Prove the AAR carries the advertised core revision and version, for every shipping ABI.",
     )
     parser.add_argument("aar")
     parser.add_argument("provenance")
     parser.add_argument("expected", help="the full 40-char core commit this build ships")
+    parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="the core product version this build ships "
+        "(default: versionName from --version-properties)",
+    )
+    parser.add_argument(
+        "--version-properties",
+        default="version.properties",
+        help="version.properties whose versionName is the expected core version "
+        "(default: ./version.properties)",
+    )
     parser.add_argument(
         "--abis",
         default=",".join(DEFAULT_ABIS),
@@ -102,9 +141,24 @@ def main() -> None:
 
     aar_path, provenance_path, expected = args.aar, args.provenance, args.expected.strip()
     abis = tuple(a.strip() for a in args.abis.split(",") if a.strip())
+    if args.expected_version is not None:
+        expected_version = args.expected_version.strip()
+    else:
+        version_properties = args.version_properties
+        if version_properties == "version.properties" and not os.path.isfile(version_properties):
+            # Also work when invoked from another working directory with the default
+            # relative path: resolve next to the repository this script belongs to.
+            repository_default = os.path.join(
+                os.path.dirname(os.path.dirname(HERE)), "version.properties"
+            )
+            if os.path.isfile(repository_default):
+                version_properties = repository_default
+        expected_version = read_version_name(version_properties)
 
     if not expected:
         fail("expected core revision is empty")
+    if not expected_version:
+        fail("expected core version is empty")
     if not abis:
         fail("no ABIs to check; a gate that checks nothing must not report success")
 
@@ -113,6 +167,7 @@ def main() -> None:
     recorded_version = fields.get("version", "")
 
     print(f"expected core revision : {expected}")
+    print(f"expected core version  : {expected_version}")
     print(f"provenance commit      : {recorded_commit}")
     print(f"provenance version     : {recorded_version}")
     print(f"shipping ABIs          : {', '.join(abis)}")
@@ -123,14 +178,16 @@ def main() -> None:
             f"'{recorded_commit}' but this build ships '{expected}'"
         )
 
-    # The version string is what Libbox.version() reports. CI sets it to the same
-    # SHA, so requiring equality keeps "runtime version" and "core revision" from
-    # ever disagreeing in a released artifact.
-    if recorded_version != expected:
+    # The version string is the kernel's product version (release/JIEJIE_VERSION),
+    # which the app's versionName must match. Since sing-ffi both commit and version
+    # are embedded in the shared library, so provenance and binary must agree.
+    if recorded_version != expected_version:
         fail(
             "core provenance version mismatch: provenance records version "
-            f"'{recorded_version}' but this build ships '{expected}'. Build the core "
-            "with SING_BOX_BUILD_VERSION=$CORE_SHA."
+            f"'{recorded_version}' but this build expects '{expected_version}' "
+            f"(from version.properties versionName). The kernel build embeds "
+            "release/JIEJIE_VERSION; keep version.properties versionName aligned "
+            "with the pinned core's release/JIEJIE_VERSION."
         )
 
     # Every shipping ABI must have its own engine. This is checked before the pin search
@@ -153,9 +210,17 @@ def main() -> None:
             f"{aar_path} does not contain the advertised core revision '{expected}'. "
             "The packaged binary was not built from the pinned revision."
         )
+    if not aar_contains(aar_path, expected_version.encode("utf-8")):
+        fail(
+            f"{aar_path} does not contain the advertised core version '{expected_version}'. "
+            "The packaged binary was not built with the version string this build ships."
+        )
 
     size = os.path.getsize(aar_path)
-    print(f"OK: libbox.aar ({size} bytes) carries core revision {expected} for {', '.join(abis)}")
+    print(
+        f"OK: libbox.aar ({size} bytes) carries core commit {expected} and version "
+        f"{expected_version} for {', '.join(abis)}"
+    )
 
 
 if __name__ == "__main__":

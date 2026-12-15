@@ -26,7 +26,7 @@ UI 采用「航空航天玻璃 + 任务控制台」设计语言：深空底色�
 
 ### 内核（唯一）
 
-- **自定义 sing-box 内核**：进程内 `libbox.aar`（gomobile，四 ABI），通过
+- **自定义 sing-box 内核**：进程内 `libbox.aar`（sing-ffi，arm64-v8a / x86_64 两 ABI），通过
   `CommandServer` / `CommandClient` 本地套接字完成热切换、测速、日志、连接列表与流量统计，
   全程无需重启内核
 - **来源可追溯**：`app/build.gradle.kts` 在构建时注入内核仓库 / 分支 / commit / 构建时间，
@@ -122,31 +122,45 @@ app/src/main/java/com/interstellar/proxy/
 ```bash
 git clone --branch testing https://github.com/Piggy-Cat-bit-shadow/sing-box /tmp/sing-box
 cd /tmp/sing-box
-go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
-go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
-# 把要发布的内核 revision 同时作为 version 与 commit 编译进去, 否则
-# :app:verifyCoreProvenance 会因为二进制自称的 revision 与 build-info 不一致而失败。
-SING_BOX_BUILD_VERSION=<coreCommit> \
-SING_BOX_BUILD_COMMIT=<coreCommit> \
-  go run ./cmd/internal/build_libbox -target android
-# build_libbox 把 AAR 写在隔离的 gomobile 工作目录里 (<root>/_libbox_build/libbox.aar),
-# 不在模块根目录; 这里用仓库里同一个 resolver, 与两个 workflow 共用一条规则。
-AAR="$(bash <app>/.github/scripts/resolve_libbox_aar.sh "$PWD")"
-cp "$AAR" <app>/app/libs/libbox.aar
-cp libbox.provenance <app>/app/libs/libbox.provenance
+# sing-ffi 调用固定版本的 kotlinc 编译生成的 Kotlin 绑定；Go 工具来自 go.mod 的
+# `tool github.com/sagernet/sing-ffi/cmd/sing-ffi`，由 `go tool sing-ffi` 解析。
+# version 由内核 release/JIEJIE_VERSION 决定（当前 0.1.63，需与 app 的 versionName
+# 一致），commit 由当前 checkout 决定。
+go run ./cmd/internal/build_libbox -target android -platform android/arm64 -android-variant main
+# 每个 target 构建都会覆盖 <root>/_libbox_build/libbox.aar；先保存 arm64 的 AAR 与 provenance。
+AAR_ARM="$(bash <app>/.github/scripts/resolve_libbox_aar.sh "$PWD")"
+cp "$AAR_ARM" /tmp/libbox-arm64.aar
+cp libbox.provenance /tmp/libbox-arm64.provenance
+go run ./cmd/internal/build_libbox -target android -platform android/amd64 -android-variant main
+AAR_X86="$(bash <app>/.github/scripts/resolve_libbox_aar.sh "$PWD")"
+# 合并为 Satelite 的单 AAR（arm64 全部条目 + x86_64 的 jni/x86_64/libbox.so），
+# 并校验两次构建的 commit/version/tags 一致；不一致会 fail-closed。
+python3 <app>/.github/scripts/merge_libbox_aar.py \
+  --arm64-aar /tmp/libbox-arm64.aar \
+  --arm64-provenance /tmp/libbox-arm64.provenance \
+  --x86_64-aar "$AAR_X86" \
+  --x86_64-provenance libbox.provenance \
+  --output-aar <app>/app/libs/libbox.aar \
+  --output-provenance <app>/app/libs/libbox.provenance
+# 门禁：provenance commit 必须等于 <coreCommit>，version 必须等于
+# version.properties 的 versionName，且两个 ABI 的 jni/<abi>/libbox.so 都在 AAR 里。
+python3 <app>/.github/scripts/check_core_provenance.py \
+  <app>/app/libs/libbox.aar <app>/app/libs/libbox.provenance <coreCommit>
 ```
 
 工具链要求（以 `cmd/internal/build_libbox` 与 `build_shared/sdk.go` 为准）：
 
 | 项目 | 版本 |
 |---|---|
-| Go | `go.mod` 的 `go` 指令版本（当前 1.25.5） |
+| Go | `go.mod` 的 `toolchain` 版本（当前 1.27.4） |
 | JDK | **openjdk 17**（`checkJavaVersion()` 硬性校验） |
 | Android NDK | `28.0.13004108`（`findNDK()` 固定） |
-| gomobile / gobind | `v0.1.12` |
+| Kotlin 编译器 | `2.4.10`（`kotlin-compiler-2.4.10.zip`，SHA-256 `473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d`） |
+| sing-ffi | `go.mod` 的 `tool` 指令（`go tool sing-ffi`，无需额外绑定工具） |
 
-`build_libbox` 还会产出 `libbox-legacy.aar`（API 21，无 naive outbound）。本 app
-`minSdk 24`，只需要 `libbox.aar`。
+`build_libbox` 默认 `-android-variant all` 还会产出 `libbox-legacy.aar`（API 21，无 naive
+outbound）。本 app `minSdk 24`，只需要 `libbox.aar`；CI 用 `-android-variant main` 并按
+arm64-v8a / x86_64 两个 target 构建后合并。
 
 ### 2. APK
 

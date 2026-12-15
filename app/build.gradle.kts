@@ -106,7 +106,7 @@ val coreCommitFull: String =
 val coreCommit: String =
     if (coreCommitFull != "unknown") coreCommitFull.take(12) else "unknown"
 
-/** Product version string baked into constant.Version (may be a tag, not a SHA). */
+/** Product version string baked into constant.Version (from the kernel's release/JIEJIE_VERSION). */
 val coreVersion: String =
     provenance["version"]?.takeIf { it.isNotBlank() } ?: "unknown"
 
@@ -273,18 +273,12 @@ val verifyCoreProvenance = tasks.register("verifyCoreProvenance") {
         // is a byte search for the identity we advertise.
         val commit = expectedCommit.trim()
         val version = expectedVersion.trim()
-        // CI builds the core with version == commit == resolved SHA, so this is
-        // exact there. When they differ (e.g. a release tag plus a SHA), the
-        // longest common string is what can be verified.
-        // CI builds the core with version == commit. A tag-style version embeds
-        // the revision (e.g. "v1.2.3-4-g<sha>"), in which case the SHA is the
-        // verifiable part. Anything else cannot be checked against the binary.
-        val candidate = when {
-            commit == version -> commit
-            version.contains(commit) -> commit
-            else -> null
-        }
-        if (candidate == null || candidate.length < 7) {
+        // sing-ffi embeds BOTH the pinned commit SHA and the product version from
+        // release/JIEJIE_VERSION into the shared libraries. They are different
+        // identities now, so verify each string against the binary independently.
+        val commitIsRevision = commit.length in 7..64 &&
+            commit.all { it in "0123456789abcdefABCDEF" }
+        if (!commitIsRevision) {
             // Do not degrade to a warning: shipping an APK whose advertised core
             // identity cannot be checked against its own binary is exactly the
             // failure this gate exists to prevent.
@@ -293,9 +287,8 @@ val verifyCoreProvenance = tasks.register("verifyCoreProvenance") {
                 Core provenance is not verifiable — refusing to ship a mislabelled APK.
                   provenance version  : $version
                   provenance revision : $commit
-                These share no comparable value, so the packaged binary cannot be
-                checked against what this APK advertises. Build the core with
-                SING_BOX_BUILD_VERSION=<resolved sha> so version and revision agree.
+                The provenance commit is not a hex revision, so the packaged binary
+                cannot be checked against what this APK advertises.
                 """.trimIndent(),
             )
         }
@@ -332,41 +325,35 @@ val verifyCoreProvenance = tasks.register("verifyCoreProvenance") {
             return false
         }
 
-        if (!aarContains(candidate)) {
+        if (!aarContains(commit)) {
             throw GradleException(
                 """
                 Core provenance mismatch — refusing to ship a mislabelled APK.
-                  packaged libbox.aar does not contain : $candidate
-                  BuildConfig CORE_COMMIT (provenance)  : $commit
-                  BuildConfig CORE_VERSION (provenance) : $version
+                  packaged libbox.aar does not contain commit : $commit
+                  BuildConfig CORE_COMMIT (provenance)        : $commit
+                  BuildConfig CORE_VERSION (provenance)       : $version
                 The AAR was not built from the revision this APK advertises.
-                Rebuild libbox.aar from the recorded revision (CI passes
-                SING_BOX_BUILD_VERSION=<core sha>), or refresh the provenance file.
+                Rebuild libbox.aar from the recorded revision (build_libbox embeds
+                the checked-out commit), or refresh the provenance file.
                 """.trimIndent(),
             )
         }
-        // When the version is a bare revision (CI sets version == commit), it must
-        // appear verbatim as well — otherwise a correct revision paired with a
-        // wrong version would still pass. Tag-style versions are not asserted here:
-        // they are not required to be embedded for the artifact to be traceable,
-        // and the revision check above already pins the binary.
-        val versionIsBareSha = version.length in 7..64 &&
-            version.all { it in "0123456789abcdefABCDEF" }
-        if (versionIsBareSha && version != candidate && !aarContains(version)) {
+        if (!aarContains(version)) {
             throw GradleException(
                 """
                 Core version mismatch — refusing to ship a mislabelled APK.
                   packaged libbox.aar does not contain : $version
                   BuildConfig CORE_VERSION (provenance) : $version
-                The binary was not built with the version string this APK advertises.
+                The binary was not built with the product version this APK advertises.
+                The version comes from the kernel's release/JIEJIE_VERSION and must
+                match version.properties versionName.
                 """.trimIndent(),
             )
         }
 
         logger.lifecycle(
-            "verifyCoreProvenance: OK — packaged libbox carries the advertised " +
-                "core identity '$candidate'" +
-                (if (version != candidate) " with version '$version'" else ""),
+            "verifyCoreProvenance: OK — packaged libbox carries core commit " +
+                "'$commit' and version '$version'",
         )
     }
 }

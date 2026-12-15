@@ -7,11 +7,11 @@
 #
 #   cp libbox.aar "${GITHUB_WORKSPACE}/app/libs/libbox.aar"
 #
-# That assumption is stale. `cmd/internal/build_libbox` runs gomobile in an isolated
-# working directory and names its output by ABSOLUTE path inside it:
+# That assumption is stale. `cmd/internal/build_libbox` runs the sing-ffi binding build in an
+# isolated working directory and names its output by ABSOLUTE path inside it:
 #
-#   outputPath := filepath.Join(gomobileWorkDir(rootDir), config.OutputName)
-#   gomobileWorkDir(root) := filepath.Join(root, "_libbox_build")
+#   outputPath := filepath.Join(workDir, variant.outputName)
+#   workDir    := filepath.Join(root, "_libbox_build")
 #
 # so the artifact is `<root>/_libbox_build/libbox.aar`. The builder copies it out to a
 # sibling `sing-box-for-android` checkout only when such a directory happens to exist,
@@ -55,7 +55,7 @@ has_legacy=false
 
 if [ "$has_primary" = false ] && [ "$has_legacy" = false ]; then
   echo "::error::build_libbox produced no libbox.aar; looked in:" >&2
-  echo "::error::  ${primary}   (the isolated gomobile work directory)" >&2
+  echo "::error::  ${primary}   (the isolated sing-ffi build work directory)" >&2
   echo "::error::  ${legacy}   (the legacy module-root location)" >&2
   exit 1
 fi
