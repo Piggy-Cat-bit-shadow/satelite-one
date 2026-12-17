@@ -166,14 +166,14 @@ class UrlTestLifecycleTest {
 
     @Test
     fun `the manual entry resolves the target once and reuses it`() {
-        val body = bodyOf("fun urlTest(groupTag: String)")
-        check(body.contains("val target = urlTestTarget(groupTag)")) {
-            "the target must be resolved once"
+        val body = bodyOf("fun urlTest(groupTag: String?, scopeTags: List<String>?)")
+        check(body.contains("val target = if (groupTag == null) wholePoolTestTag() else urlTestTarget(groupTag)")) {
+            "the target must be resolved once (null = whole pool, a group tab = its own group)"
         }
-        check(body.contains("runKernelUrlTest(target = target, manual = true)")) {
+        check(body.contains("runKernelUrlTest(target = target, manual = true, scopeTags = scopeTags)")) {
             "the RPC must use that target"
         }
-        check(body.contains("beginTestRun(target)")) {
+        check(body.contains("beginTestRun(target, scopeTags)")) {
             "the progress/summary bookkeeping must use the SAME target"
         }
     }

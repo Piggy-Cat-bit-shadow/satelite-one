@@ -181,6 +181,15 @@ fun NodesPage(viewModel: AppViewModel) {
         if (testedTags.isEmpty()) null
         else computeNodesTestSummary(testedTags, testResult, genericFailNote)
     val testRunning = testing
+    // A member is pending while this run is being accounted and it has no
+    // terminal result yet. testResult is this run's own outcome map, so a
+    // previous run's success can never make a pending node look finished.
+    val pendingTags: Set<String> =
+        if (testRunning || testProg != null) {
+            testedTags.filterTo(mutableSetOf()) { it !in testResult }
+        } else {
+            emptySet()
+        }
 
     Column(
         modifier = Modifier
@@ -236,11 +245,28 @@ fun NodesPage(viewModel: AppViewModel) {
             }
         }
         val nodeItems = remember(allItems) { allItems.filterNot(::isGroupItem) }
-        // group references (airport sub-groups) ride at the list head
-        // as tappable group cards — tapping points THIS group at them. The
-        // auto group reference is skipped: the top 自动 tab IS its switch.
-        val groupItems = remember(allItems) {
-            allItems.filter(::isGroupItem).filterNot { it.tag == MinimalConfigBuilder.AUTO_TAG }
+        // Group references ride at the list head — only on GROUP tabs, where
+        // they pick a nested sub-group inside the group (raw configs nest
+        // selectors). The MAIN tab's group cards are gone: pointing main at a
+        // urltest group is exactly what the ⚡ tab capsules already do, so the
+        // cards read as dead weight. The auto group reference is always
+        // skipped: the 自动 tab IS its switch.
+        val groupItems = remember(allItems, isMainTab) {
+            if (isMainTab) {
+                emptyList()
+            } else {
+                allItems.filter(::isGroupItem).filterNot { it.tag == MinimalConfigBuilder.AUTO_TAG }
+            }
+        }
+        // a group-tab test covers only that group's nodes — its member tags
+        // that map into the stored pool (raw-config member names that don't
+        // map degrade to a whole-pool run)
+        val testScopeTags = if (isMainTab) {
+            null
+        } else {
+            currentTab?.items?.map { it.tag }
+                ?.filter { nodeByTag.containsKey(it) }
+                ?.takeIf { it.isNotEmpty() }
         }
         // Selection precedence: LIVE core state first (fresh truth), then the
         // stored pick (instant feedback while the stopped core just baked it
@@ -255,7 +281,19 @@ fun NodesPage(viewModel: AppViewModel) {
                 ?: mainGroup.selected
         }?.takeIf { it.isNotBlank() }
         val selectedTag = when {
-            !isMainTab -> runtimeSelected ?: ""
+            !isMainTab -> {
+                // A concrete main selection that lives in THIS group (a manual
+                // pick made from the tab) wins the highlight; otherwise the
+                // group's own selection (auto pick / pinned node) shows.
+                val mainSel = mainRuntimeSelected
+                if (mainSel != null && groups.none { it.tag == mainSel } &&
+                    currentTab?.items?.any { it.tag == mainSel } == true
+                ) {
+                    mainSel
+                } else {
+                    runtimeSelected ?: ""
+                }
+            }
             else -> {
                 val sel = mainRuntimeSelected
                 // 选中项本身是个分组(auto / 机场 ♻️)时,高亮穿透到该分组
@@ -361,7 +399,10 @@ fun NodesPage(viewModel: AppViewModel) {
                 modifier = Modifier
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.primaryMuted)
-                    .pressableClick { viewModel.urlTest(currentTab?.tag ?: MinimalConfigBuilder.GROUP_TAG) }
+                    .pressableClick {
+                        // main tab → whole pool; group tab → only its own group
+                        viewModel.urlTest(if (isMainTab) null else currentTab?.tag, testScopeTags)
+                    }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
                 if (testActive) {
@@ -450,8 +491,39 @@ fun NodesPage(viewModel: AppViewModel) {
         // whose tab is not a group at all - must not send a selection the core refuses.
         val selectionGroup = currentTab?.tag
         val onNodeTap: (NodeEntry) -> Unit = { item ->
-            if (tabSelectable && selectionGroup != null) {
-                viewModel.selectNode(selectionGroup, item.tag)
+            when {
+                // group reference card (group tabs only): select it within the
+                // group's own selector (nested pick). A urltest group can't hold
+                // a selection — jump to the tapped group's tab instead of a dead tap
+                isGroupItem(item) -> if (isMainTab || tabSelectable) {
+                    viewModel.selectNode(currentTab?.tag ?: MinimalConfigBuilder.GROUP_TAG, item.tag)
+                } else if (groups.any { it.tag == item.tag }) {
+                    activeTab = item.tag
+                } else {
+                    Unit
+                }
+
+                // a node tap on a group tab ALWAYS switches traffic and lands
+                // on manual: generated configs carry every node in the main
+                // selector, so the pick goes straight there (a urltest group
+                // can't hold one); raw configs whose group holds nodes the main
+                // lacks pin the node inside the group and route main through it
+                !isMainTab -> {
+                    val tab = currentTab
+                    if (tab != null && tabSelectable &&
+                        mainGroup?.items?.any { it.tag == item.tag } != true
+                    ) {
+                        viewModel.selectNodeViaGroup(tab.tag, item.tag)
+                    } else {
+                        viewModel.selectNode(mainGroup?.tag ?: MinimalConfigBuilder.GROUP_TAG, item.tag)
+                    }
+                }
+
+                else -> if (tabSelectable && selectionGroup != null) {
+                    viewModel.selectNode(selectionGroup, item.tag)
+                } else {
+                    Unit
+                }
             }
         }
 
@@ -474,6 +546,7 @@ fun NodesPage(viewModel: AppViewModel) {
                         NodeGridCell(
                             item = item,
                             selected = item.tag == selectedTag,
+                            pending = item.tag in pendingTags,
                             onClick = { onNodeTap(item) },
                             onLongPress = { if (!isGroupItem(item)) detailItem = item },
                         )
@@ -492,6 +565,7 @@ fun NodesPage(viewModel: AppViewModel) {
                     NodeRow(
                         item = item,
                         selected = item.tag == selectedTag,
+                        pending = item.tag in pendingTags,
                         onClick = { onNodeTap(item) },
                         onLongPress = { if (!isGroupItem(item)) detailItem = item },
                     )
@@ -660,6 +734,7 @@ private fun TestSummaryBar(
 private fun NodeRow(
     item: NodeEntry,
     selected: Boolean,
+    pending: Boolean,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -734,6 +809,8 @@ private fun NodeRow(
             }
             if (isGroupItem(item)) {
                 Text("›", color = colors.textTertiary, fontSize = 18.sp)
+            } else if (pending) {
+                TestingSpinner()
             } else {
                 DelayBadge(delay = item.delay, completedAt = item.testedAt)
             }
@@ -746,6 +823,7 @@ private fun NodeRow(
 private fun NodeGridCell(
     item: NodeEntry,
     selected: Boolean,
+    pending: Boolean,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -838,11 +916,15 @@ private fun NodeGridCell(
                 }
             }
             if (!isGroupItem(item)) {
-                DelayBadge(
-                    delay = item.delay,
-                    completedAt = item.testedAt,
-                    modifier = Modifier.align(Alignment.End),
-                )
+                if (pending) {
+                    TestingSpinner(modifier = Modifier.align(Alignment.End))
+                } else {
+                    DelayBadge(
+                        delay = item.delay,
+                        completedAt = item.testedAt,
+                        modifier = Modifier.align(Alignment.End),
+                    )
+                }
             }
         }
     }
@@ -1020,6 +1102,33 @@ private fun DetailRow(label: String, value: String) {
             maxLines = if (value.length > 60) 8 else 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        )
+    }
+}
+
+/** Per-node in-run spinner that replaces the delay badge while testing. */
+@Composable
+private fun TestingSpinner(modifier: Modifier = Modifier) {
+    val color = LocalInterstellarColors.current.primary
+    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "nodeSpin")
+    val sweep by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            androidx.compose.animation.core.tween(750, easing = androidx.compose.animation.core.LinearEasing),
+        ),
+        label = "nodeSpinA",
+    )
+    androidx.compose.foundation.Canvas(modifier = modifier.size(14.dp)) {
+        drawArc(
+            color = color,
+            startAngle = sweep,
+            sweepAngle = 270f,
+            useCenter = false,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                2.dp.toPx(),
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            ),
         )
     }
 }

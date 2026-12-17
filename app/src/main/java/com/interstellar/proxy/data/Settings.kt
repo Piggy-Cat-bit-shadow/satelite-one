@@ -238,6 +238,18 @@ object Settings {
             commit()
         }
 
+    /**
+     * One-shot marker: nodes stored before the clash parser read a
+     * subscription's proxy-server resolvers have been backfilled from the
+     * retained raw bodies (SubscriptionRepository.load).
+     */
+    var serverDnsBackfilled: Boolean
+        get() = properties.getProperty("serverDnsBackfilled", "false").toBoolean()
+        set(value) {
+            properties.setProperty("serverDnsBackfilled", value.toString())
+            commit()
+        }
+
     /** Subscription auto-update. */
     var autoUpdateEnabled: Boolean
         get() = properties.getProperty("autoUpdateEnabled", "true").toBoolean()

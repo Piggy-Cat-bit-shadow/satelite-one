@@ -26,6 +26,7 @@ import com.interstellar.proxy.data.SubscriptionUpdateCoordinator
 import com.interstellar.proxy.data.SubscriptionUpdateCoordinator.ActiveConfigAction
 import com.interstellar.proxy.data.SubscriptionUpdateCoordinator.UpdateReport
 import com.interstellar.proxy.data.config.MinimalConfigBuilder
+import com.interstellar.proxy.data.config.ProbeLane
 import com.interstellar.proxy.data.config.parseStaticGroups
 import com.interstellar.proxy.data.model.RoutingMode
 import com.interstellar.proxy.data.net.SubscriptionFetcher
@@ -35,6 +36,7 @@ import io.nekohasekai.libbox.StatusMessage
 import io.nekohasekai.libbox.formatBytes
 import com.interstellar.proxy.core.CoreGroup
 import com.interstellar.proxy.core.CoreGroupItem
+import com.interstellar.proxy.core.UnifiedDelay
 import com.interstellar.proxy.core.UrlTestResult
 import com.interstellar.proxy.core.urlTestResultsUpdate
 import com.interstellar.proxy.utils.CommandClient
@@ -43,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +54,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -448,6 +452,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      */
     private val kernelUrlTestMutex = kotlinx.coroutines.sync.Mutex()
 
+    /** Serialises the compound read-modify-write of the result map by app-side lane probes. */
+    private val unifiedResultLock = Mutex()
+
     private val _subscriptions =
         MutableStateFlow(SubscriptionRepository.subscriptions.toList())
     val subscriptions: StateFlow<List<SubscriptionRepository.Subscription>> = _subscriptions
@@ -533,6 +540,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _addingSub.value = false
         _addSubError.value = null
         _message.value = str(com.interstellar.proxy.R.string.vm_import_cancelled)
+    }
+
+    /** Drops the last import failure, so a reopened add dialog starts clean. */
+    fun clearAddSubError() {
+        _addSubError.value = null
     }
 
     /** True while any subscription refresh triggered by pull-to-refresh runs. */
@@ -636,6 +648,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         /** The kernel's per-round probe concurrency (`constant.URLTestConcurrencyLimit`). */
         const val KERNEL_URL_TEST_CONCURRENCY = 10
+
+        /** One budget for the two requests of a lane probe (matches the REST delay API's 5s). */
+        const val PROBE_TIMEOUT_MS = 5_000L
+
+        /** App-side lane probes in flight at once — bounded like the TCP ping waves. */
+        const val PROBE_LANE_CONCURRENCY = 12
     }
 
     private val commandClient = CommandClient(
@@ -985,7 +1003,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // it cannot open the manual spinner or clear the manual run's progress. It used
                 // to call the client directly here, which meant a smart test could interleave
                 // with a manual one.
-                runKernelUrlTest(target = MinimalConfigBuilder.AUTO_TAG, manual = false)
+                runKernelUrlTest(target = MinimalConfigBuilder.AUTO_TAG, manual = false, scopeTags = null)
             }
         }
     }
@@ -1781,6 +1799,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * A node tap inside a group tab whose node the main selector does not carry
+     * (raw airport configs): pin the node inside the group's own selector, then
+     * route the main selector through the group — traffic rides the tapped node
+     * and the stored selection lands on the group.
+     *
+     * The two selections go through [selectNodeWithIdentity] so the same
+     * request-identity/read-back rules guard them: the main→group step runs only
+     * after the group confirmed it holds the node.
+     */
+    fun selectNodeViaGroup(groupTag: String, nodeTag: String) {
+        val mainTag = wholePoolMainSelector() ?: return
+        Settings.selectedOutboundGroup = mainTag
+        Settings.selectedOutboundTag = groupTag
+        _selectedOutboundTag.value = groupTag
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_status.value == Status.Started) {
+                selectNodeWithIdentity(groupTag, nodeTag) {
+                    selectNodeWithIdentity(mainTag, groupTag)
+                    // The stored tuple describes the main selector riding the group.
+                    Settings.selectedOutboundGroup = mainTag
+                    Settings.selectedOutboundTag = groupTag
+                    _selectedOutboundTag.value = groupTag
+                }
+            } else {
+                // stopped: a generated config bakes the pick; a raw config is passed
+                // through untouched and restored once the core is up.
+                val config = SubscriptionRepository.regenerateActiveConfig()
+                if (config != null) {
+                    _staticGroups.value = parseStaticGroups(config)
+                }
+                _selectedOutboundTag.value = Settings.selectedOutboundTag
+            }
+        }
+    }
+
+    /** The main selector as the configs name it (generated tag, else first selector). */
+    private fun wholePoolMainSelector(): String? =
+        _staticGroups.value.find { it.tag == MinimalConfigBuilder.GROUP_TAG }?.tag
+            ?: _groups.value.find { it.tag == MinimalConfigBuilder.GROUP_TAG }?.tag
+            ?: _staticGroups.value.firstOrNull { it.type.equals("selector", ignoreCase = true) }?.tag
+            ?: _groups.value.firstOrNull { it.type.equals("selector", ignoreCase = true) }?.tag
+
+    /**
      * True once a restore has been attempted for the current core.
      *
      * Reset when the core stops. It exists so the stream of group snapshots cannot push the
@@ -1967,34 +2028,72 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Resolve the group a manual url-test should target.
      *
-     * urltest groups (auto) are testable directly. The main entry is
-     * a *selector* whose members mix group and node tags, and the kernel's
-     * per-item pass skips those wholesale ("大量未测"), so a selector keeps
-     * falling back to [MinimalConfigBuilder.AUTO_TAG], whose members are every node.
+     * A group tab names the group to test directly, so a region tab's run covers
+     * only that group. An unknown tag (or one from a config that has gone away)
+     * falls back to [resolveUrlTestTarget] (the main entry stays whole-pool via
+     * [wholePoolTestTag]).
      */
-    private fun urlTestTarget(groupTag: String): String =
-        resolveUrlTestTarget(groupTag, _groups.value)
+    private fun urlTestTarget(groupTag: String): String {
+        if (groupTag.isNotBlank() &&
+            (_groups.value.any { it.tag == groupTag } || _staticGroups.value.any { it.tag == groupTag })
+        ) {
+            return groupTag
+        }
+        return resolveUrlTestTarget(groupTag, _groups.value)
+    }
 
     /**
-     * Manual URL Test. The RPC call is the whole lifecycle.
-     *
-     * Same shape as the official client's `urlTestGroup`: mark testing, call, clear in finally.
-     * The target is resolved ONCE here and then used for the RPC, the progress denominator and
-     * the summary, so the three can no longer describe different groups.
+     * Kernel-side tag a whole-pool run should test: `auto` when the config carries
+     * our urltest-all group (its flat member list IS every node), else the main
+     * selector — raw configs name theirs anything, and a partial pass over it
+     * beats a command against a group that doesn't exist.
      */
-    fun urlTest(groupTag: String) {
-        val target = urlTestTarget(groupTag)
+    private fun wholePoolTestTag(): String {
+        val live = _groups.value
+        val static = _staticGroups.value
+        if (live.any { it.tag == MinimalConfigBuilder.AUTO_TAG } ||
+            static.any { it.tag == MinimalConfigBuilder.AUTO_TAG }
+        ) {
+            return MinimalConfigBuilder.AUTO_TAG
+        }
+        return static.find { it.tag == MinimalConfigBuilder.GROUP_TAG }?.tag
+            ?: live.find { it.tag == MinimalConfigBuilder.GROUP_TAG }?.tag
+            ?: static.firstOrNull { it.type.equals("selector", ignoreCase = true) }?.tag
+            ?: live.firstOrNull { it.type.equals("selector", ignoreCase = true) }?.tag
+            ?: resolveUrlTestTarget(MinimalConfigBuilder.GROUP_TAG, live)
+    }
+
+    /**
+     * Manual URL Test.
+     *
+     * [groupTag] null = the whole pool (main tab / dashboard): the app's own
+     * `auto` urltest group when the config has one. A group tab passes its own
+     * tag, so the run covers only that group's members.
+     *
+     * [scopeTags] optionally narrows the members the UI accounts for — the node
+     * tags the page's group tab maps into the stored pool.
+     */
+    fun urlTest(groupTag: String?) = urlTest(groupTag, null)
+
+    fun urlTest(groupTag: String?, scopeTags: List<String>?) {
+        val target = if (groupTag == null) wholePoolTestTag() else urlTestTarget(groupTag)
         viewModelScope.launch(Dispatchers.IO) {
             if (_status.value == Status.Started) {
-                runKernelUrlTest(target = target, manual = true)?.let { failure ->
+                // Unified delay: a generated config carries a loopback probe lane
+                // (ProbeLane), so per-node warm-request probes run app-side in
+                // bounded waves and stream results as they land. A raw config has
+                // no lane → the kernel's urltest RPC stays the path for it.
+                val lane = ProbeLane.ofConfig(ConfigStore.readActiveConfig())
+                if (lane != null && runUnifiedDelayUrlTest(lane, target, scopeTags)) return@launch
+                runKernelUrlTest(target = target, manual = true, scopeTags = scopeTags)?.let { failure ->
                     _message.value = str(com.interstellar.proxy.R.string.vm_test_failed, failure)
                 }
             } else {
                 // The headless probe path owns its own core, so it keeps its own error handling;
                 // it reaches the kernel through the same single call.
-                beginTestRun(target)
+                beginTestRun(target, scopeTags)
                 _testing.value = true
-                _testProgress.value = initialProgress(target)
+                _testProgress.value = initialProgress(target, scopeTags)
                 try {
                     runDisconnectedUrlTest(target)
                 } catch (e: Exception) {
@@ -2006,6 +2105,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    /** Members of a run: an explicit UI scope when one was given, else the target's eligible items. */
+    private fun testMemberTags(target: String, scopeTags: List<String>?): List<String> =
+        scopeTags?.takeIf { it.isNotEmpty() }?.distinct() ?: eligibleUrlTestTags(target)
 
     /**
      * The nodes a batch url-test actually submits, resolved once for the whole run.
@@ -2026,11 +2129,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * historical delay cache is not this run's member set, so using it made the total describe
      * nodes that were never submitted.
      */
-    private fun urlTestTotal(target: String): Int? =
-        eligibleUrlTestTags(target).size.takeIf { it > 0 }
+    private fun urlTestTotal(target: String, scopeTags: List<String>? = null): Int? {
+        val eligible = if (scopeTags.isNullOrEmpty()) eligibleUrlTestTags(target) else scopeTags.distinct()
+        return eligible.size.takeIf { it > 0 }
+    }
 
     /** Progress to publish when a manual run starts; null = show 测速中… without numbers. */
-    private fun initialProgress(target: String): Pair<Int, Int>? = urlTestTotal(target)?.let { 0 to it }
+    private fun initialProgress(target: String, scopeTags: List<String>? = null): Pair<Int, Int>? =
+        urlTestTotal(target, scopeTags)?.let { 0 to it }
 
     /**
      * Drop the finished run's result banner.
@@ -2053,8 +2159,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * and the summary describe the run that was just requested, using the target that was
      * actually submitted.
      */
-    private fun beginTestRun(target: String) {
-        val eligible = eligibleUrlTestTags(target)
+    private fun beginTestRun(target: String, scopeTags: List<String>? = null) {
+        val eligible = testMemberTags(target, scopeTags)
         testRunReported.clear()
         testRunTags = eligible.toSet()
         _testTags.value = eligible
@@ -2067,6 +2173,74 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             "test",
             "batch start: ${eligible.size} node(s) in group '$target': ${eligible.joinToString()}",
         )
+    }
+
+    /** The probe lane refused or vanished mid-run — abort the app-side sweep, fall back to the kernel. */
+    private class LaneUnavailableException(message: String) : Exception(message)
+
+    /**
+     * Unified-delay run over the generated config's probe lane (see [UnifiedDelay]).
+     *
+     * The lane is the config's loopback-only mixed inbound: one account per node,
+     * one route rule per account. Each node is measured with a warm request (two
+     * HEADs over one connection, the second timed) in waves of
+     * [PROBE_LANE_CONCURRENCY]; results stream into [urlTestResults] under
+     * [unifiedResultLock], then [publishTestRunResults] updates the run's own
+     * outcome map and progress from that same snapshot.
+     *
+     * Returns false when there is nothing to probe or the lane stops confirming
+     * tunnels; the caller then falls back to the kernel's urltest round for the
+     * whole target. Raw configs never enter here — they carry no lane.
+     */
+    private suspend fun runUnifiedDelayUrlTest(
+        lane: ProbeLane,
+        target: String,
+        scopeTags: List<String>?,
+    ): Boolean = kernelUrlTestMutex.withLock {
+        val tags = testMemberTags(target, scopeTags)
+        if (tags.isEmpty()) return@withLock false
+        beginTestRun(target, scopeTags)
+        _testing.value = true
+        _testProgress.value = initialProgress(target, scopeTags)
+        val laneLost = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            val semaphore = Semaphore(PROBE_LANE_CONCURRENCY)
+            coroutineScope {
+                tags.forEach { tag ->
+                    launch {
+                        semaphore.withPermit {
+                            when (val outcome = UnifiedDelay.measure(lane, tag, UnifiedDelay.TEST_URL, PROBE_TIMEOUT_MS)) {
+                                is UnifiedDelay.Outcome.Measured -> recordUnifiedDelay(tag, outcome.millis)
+                                // A node that could not carry the request is this run's terminal failure.
+                                is UnifiedDelay.Outcome.NodeFailed -> recordUnifiedDelay(tag, 0)
+                                is UnifiedDelay.Outcome.LaneUnavailable -> {
+                                    laneLost.set(true)
+                                    throw LaneUnavailableException(outcome.reason)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: LaneUnavailableException) {
+            com.interstellar.proxy.core.AppLog.log(
+                "test",
+                "unified probe lane unavailable for '$target': ${e.message}",
+            )
+        } finally {
+            _testing.value = false
+            _testProgress.value = null
+        }
+        !laneLost.get()
+    }
+
+    /** One node's warm-request outcome: `delay > 0` success, `0` a terminal failure, same-second allowed. */
+    private suspend fun recordUnifiedDelay(tag: String, delayMs: Int) {
+        val result = UrlTestResult(delayMs, System.currentTimeMillis() / 1000)
+        unifiedResultLock.withLock {
+            _urlTestResults.value = _urlTestResults.value.toMutableMap().also { it[tag] = result }
+            publishTestRunResults(_urlTestResults.value)
+        }
     }
 
     /**
@@ -2152,17 +2326,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * Boolean: a libbox failure reads "url test: get command client: <cause>", which names the
      * boundary that actually failed - no command socket, core gone, dial rejected.
      */
-    private suspend fun runKernelUrlTest(target: String, manual: Boolean): String? =
+    private suspend fun runKernelUrlTest(
+        target: String,
+        manual: Boolean,
+        scopeTags: List<String>?,
+    ): String? =
         kernelUrlTestMutex.withLock {
             if (manual) {
-                beginTestRun(target)
+                beginTestRun(target, scopeTags)
                 _testing.value = true
-                _testProgress.value = initialProgress(target)
+                _testProgress.value = initialProgress(target, scopeTags)
             } else {
-                // A smart-mode run must not touch the manual test's UI state. It still needs the
+                // An automatic run must not touch the manual test's UI state. It still needs the
                 // display bookkeeping, so the stream can attribute its results to the right target
                 // without ever touching _testing.
-                beginTestRun(target)
+                beginTestRun(target, scopeTags)
             }
             try {
                 CommandTarget.standaloneClient().urlTest(target)
@@ -2179,14 +2357,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Spin up the core without TUN so url-test can run while the UI stays
-     * 未连接. Restores the previous config afterwards.
+     * 未连接. [target] is the group resolved for this run (a region tab's own
+     * group when scoped). Restores the previous config afterwards.
      */
     private suspend fun runDisconnectedUrlTest(target: String = MinimalConfigBuilder.AUTO_TAG) {
         probing = true
         probeSocketUp = false
         val previous = ConfigStore.readActiveConfig()
         try {
-            val probe = SubscriptionRepository.regenerateActiveConfig(includeTun = false)
+            SubscriptionRepository.regenerateActiveConfig(includeTun = false)
                 ?: throw IllegalStateException(
                     SubscriptionRepository.lastConfigError
                         ?: str(com.interstellar.proxy.R.string.vm_no_test_config),
@@ -2395,7 +2574,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return (probeRounds + 1).toLong() * KERNEL_PROBE_TIMEOUT_MS
     }
 
-    fun addSubscriptionFromUrl(name: String, url: String) {
+    fun addSubscriptionFromUrl(name: String, url: String, announce: Boolean = false) {
         addSubJob = viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
             _addingSub.value = true
@@ -2407,6 +2586,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     url,
                     result.body,
                     result,
+                    announce,
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -2422,7 +2602,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addSubscriptionFromText(name: String, text: String) {
+    fun addSubscriptionFromText(name: String, text: String, announce: Boolean = false) {
         // Tracked like the URL path so Cancel can actually abort a text import
         // (previously addSubJob was only assigned here in the URL branch, so
         // cancelling a paste let the import complete anyway).
@@ -2431,7 +2611,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _addingSub.value = true
             _addSubError.value = null
             try {
-                importContent(name.ifBlank { str(com.interstellar.proxy.R.string.vm_local_subscription) }, null, text, null)
+                importContent(name.ifBlank { str(com.interstellar.proxy.R.string.vm_local_subscription) }, null, text, null, announce)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2455,11 +2635,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         else -> str(com.interstellar.proxy.R.string.repo_unsupported_no_tun)
     }
 
+    /**
+     * @param announce also raise the page toast on success — for imports the
+     * user did not type in (QR scan), where the dialog closes on its own and
+     * the new card lands at the end of the list, possibly off-screen.
+     */
     private fun importContent(
         name: String,
         url: String?,
         body: String,
         traffic: SubscriptionFetcher.FetchResult?,
+        announce: Boolean = false,
     ) {
         // stamp the subscription id on nodes up front so mix source labels work
         val subId = SubscriptionRepository.newSubscriptionId()
@@ -2527,7 +2713,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // NOT auto-checked into the mix pool: the user ticks it in the
                 // subscription list (toggleMixSubscription → applyPoolChange
                 // regenerates and the node list syncs from the state flow)
-                _message.value = str(com.interstellar.proxy.R.string.vm_imported_nodes, parsed.nodes.size)
+                val imported = str(com.interstellar.proxy.R.string.vm_imported_nodes, parsed.nodes.size)
+                _message.value = imported
+                if (announce) showToast(imported, UiToast.Kind.Success)
             }
 
             SubscriptionParser.Result.Empty -> {
@@ -2549,11 +2737,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         _addSubError.value = failure
                         return
                     }
-                    _message.value = str(
+                    val imported = str(
                         com.interstellar.proxy.R.string.vm_imported_raw,
                         name,
                         com.interstellar.proxy.data.subscription.RawConfigFormat.from(format)?.label ?: "",
                     )
+                    _message.value = imported
+                    if (announce) showToast(imported, UiToast.Kind.Success)
                 } else {
                     SubscriptionRepository.rawFileOf(subId).delete()
                     _message.value = str(com.interstellar.proxy.R.string.vm_unrecognized_content)

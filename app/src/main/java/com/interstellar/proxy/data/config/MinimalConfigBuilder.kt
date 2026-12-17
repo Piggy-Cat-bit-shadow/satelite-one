@@ -6,6 +6,7 @@ import com.interstellar.proxy.data.model.NodeType
 import com.interstellar.proxy.data.model.ProxyNode
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -36,6 +37,9 @@ object MinimalConfigBuilder {
     const val AUTO_TAG = "auto"
     const val DIRECT_TAG = "direct"
 
+    /** DNS server a subscription-pinned server address folds into (`hosts` semantics). */
+    private const val DNS_HOSTS_TAG = "dns-hosts"
+
     /** Tags a node name must never collide with. */
     private val RESERVED_TAGS = setOf(GROUP_TAG, AUTO_TAG, DIRECT_TAG, "tun-in", "mixed-in")
 
@@ -61,19 +65,27 @@ object MinimalConfigBuilder {
         val mixedPort: Int = 2080,
         /** When false, skip TUN so url-test can run without claiming the VPN. */
         val includeTun: Boolean = true,
+        /**
+         * Per-node [ProbeLane] for unified-delay measurement. Null = not emitted
+         * (a raw config, or a caller that only needs the config shape).
+         */
+        val probe: ProbeLane? = null,
     )
 
     fun build(nodes: List<ProxyNode>, options: BuildOptions): String {
         val tags = dedupeTags(nodes)
+        // Subscription-declared resolvers of node servers, resolved before the
+        // outbounds: every hinted outbound points at one of these DNS servers.
+        val serverDns = ServerDnsWire.singbox(nodes, tags)
         val json = buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
                 put("timestamp", true)
             }
-            putJsonObject("dns") { buildDns() }
-            putJsonArray("inbounds") { buildInbounds(options) }
-            putJsonArray("outbounds") { buildOutbounds(nodes, tags, options) }
-            putJsonObject("route") { buildRoute() }
+            putJsonObject("dns") { buildDns(serverDns) }
+            putJsonArray("inbounds") { buildInbounds(options, tags) }
+            putJsonArray("outbounds") { buildOutbounds(nodes, tags, options, serverDns) }
+            putJsonObject("route") { buildRoute(if (options.probe != null) tags else emptyList()) }
             putJsonObject("experimental") {
                 putJsonObject("cache_file") {
                     put("enabled", true)
@@ -95,7 +107,7 @@ object MinimalConfigBuilder {
 
     // ---- inbounds ----
 
-    private fun kotlinx.serialization.json.JsonArrayBuilder.buildInbounds(options: BuildOptions) {
+    private fun kotlinx.serialization.json.JsonArrayBuilder.buildInbounds(options: BuildOptions, tags: List<String>) {
         if (options.includeTun) {
             add(
                 buildJsonObject {
@@ -139,6 +151,28 @@ object MinimalConfigBuilder {
                 },
             )
         }
+        options.probe?.let { lane ->
+            // Loopback-only and password-protected: every account is one node.
+            // The app measures unified delay through this lane (UnifiedDelay).
+            add(
+                buildJsonObject {
+                    put("type", "mixed")
+                    put("tag", ProbeLane.INBOUND_TAG)
+                    put("listen", "127.0.0.1")
+                    put("listen_port", lane.port)
+                    putJsonArray("users") {
+                        tags.forEach { tag ->
+                            add(
+                                buildJsonObject {
+                                    put("username", tag)
+                                    put("password", lane.secret)
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
     }
 
     // ---- outbounds ----
@@ -147,6 +181,7 @@ object MinimalConfigBuilder {
         nodes: List<ProxyNode>,
         tags: List<String>,
         options: BuildOptions,
+        serverDns: ServerDnsWire.Singbox,
     ) {
         val defaultTag = options.selectedNodeTag?.takeIf { it in tags || it == AUTO_TAG } ?: AUTO_TAG
         // the single selector: auto (urltest over every node) + every node
@@ -177,11 +212,14 @@ object MinimalConfigBuilder {
                     stTag = "$tag-shadowtls-${i++}"
                 }
                 detourTag = stTag
-                extras.add(buildShadowTlsOutbound(node, stTag))
+                // the detour dials the same server, so it resolves it the same way
+                extras.add(
+                    buildShadowTlsOutbound(node, stTag).resolvingServerThrough(serverDns.resolverByTag[tag]),
+                )
             } else {
                 detourTag = null
             }
-            add(nodeToOutbound(node, tag, detourTag))
+            add(nodeToOutbound(node, tag, detourTag).resolvingServerThrough(serverDns.resolverByTag[tag]))
         }
         extras.forEach { add(it) }
         // referenced by the LAN route rule below
@@ -198,6 +236,20 @@ object MinimalConfigBuilder {
         put("idle_timeout", URLTEST_IDLE_TIMEOUT)
     }
 
+    /**
+     * The subscription declares a private resolver for this node's server
+     * ([ProxyNode.serverDns]): the outbound resolves its own server address
+     * through that DNS server instead of the app's default. A per-outbound
+     * `domain_resolver` is honored ahead of the legacy `outbound: any` DNS
+     * rule below.
+     */
+    private fun JsonObject.resolvingServerThrough(resolverTag: String?): JsonObject =
+        if (resolverTag == null) {
+            this
+        } else {
+            JsonObject(toMutableMap().apply { put("domain_resolver", JsonPrimitive(resolverTag)) })
+        }
+
     // ---- dns / route ----
 
     /**
@@ -209,9 +261,16 @@ object MinimalConfigBuilder {
      * - `dns-remote` (DoH through the selector) answers application queries, so
      *   lookups are not leaked to the underlying network.
      *
-     * No CN/overseas split, no geo rule sets, no ad blocking, no hosts entries.
+     * No CN/overseas split, no geo rule sets, no ad blocking, no user-defined
+     * hosts policy. A subscription-pinned node server address is the one extra:
+     * it is the address the airport's own document declares, not app policy.
      */
-    private fun kotlinx.serialization.json.JsonObjectBuilder.buildDns() {
+    private fun kotlinx.serialization.json.JsonObjectBuilder.buildDns(serverDns: ServerDnsWire.Singbox) {
+        // The hosts layer: node server addresses the subscription pins outright
+        // (a pinned server needs no resolver). There are no user DNS overrides
+        // in this minimal generator — the app does not own DNS policy.
+        val hostsRows = linkedMapOf<String, String>()
+        for ((server, address) in serverDns.pinned) hostsRows.putIfAbsent(server, address)
         putJsonArray("servers") {
             add(
                 buildJsonObject {
@@ -243,8 +302,34 @@ object MinimalConfigBuilder {
                     put("detour", DIRECT_TAG)
                 },
             )
+            if (hostsRows.isNotEmpty()) {
+                add(
+                    buildJsonObject {
+                        put("tag", DNS_HOSTS_TAG)
+                        put("type", "hosts")
+                        putJsonObject("predefined") {
+                            hostsRows.forEach { (domain, address) -> put(domain, address) }
+                        }
+                    },
+                )
+            }
+            // one DNS server per resolver the node outbounds point at; a resolver
+            // named by a hostname bootstraps through the system-local server.
+            serverDns.servers.forEach { add(singboxResolverServer(it)) }
         }
         putJsonArray("rules") {
+            // Subscription-pinned server addresses answer ahead of everything
+            // else, as the hosts layer is meant to.
+            if (hostsRows.isNotEmpty()) {
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain") {
+                            hostsRows.keys.forEach { add(it) }
+                        }
+                        put("server", DNS_HOSTS_TAG)
+                    },
+                )
+            }
             // Bootstrap first: a DoH server whose address is a domain must resolve
             // through the system resolver, not through itself.
             add(
@@ -276,6 +361,21 @@ object MinimalConfigBuilder {
         put("final", "dns-remote")
         put("strategy", "prefer_ipv4")
         put("independent_cache", true)
+    }
+
+    /**
+     * A subscription resolver as sing-box DNS server JSON, bootstrapped through
+     * this generator's `dns-local` instead of the full generator's `dns-cn`:
+     * the minimal config has no CN DNS server, and a hostname-addressed resolver
+     * still needs a resolver for its own address.
+     */
+    private fun singboxResolverServer(server: JsonObject): JsonObject {
+        val resolver = server["domain_resolver"] as? JsonPrimitive ?: return server
+        if (resolver.content != ServerDnsWire.BOOTSTRAP_TAG) return server
+        return buildJsonObject {
+            server.forEach { (key, value) -> put(key, value) }
+            put("domain_resolver", "dns-local")
+        }
     }
 
     /**
@@ -317,9 +417,21 @@ object MinimalConfigBuilder {
      * so the mode machinery adds no outbound dependency that a config could
      * reference and not have.
      */
-    private fun kotlinx.serialization.json.JsonObjectBuilder.buildRoute() {
+    private fun kotlinx.serialization.json.JsonObjectBuilder.buildRoute(laneAccounts: List<String>) {
         putJsonArray("rules") {
             add(buildJsonObject { put("action", "sniff") })
+            // One rule per node: the lane's account for a node leaves through
+            // that node, whatever the routing mode, LAN rule or route.final say.
+            // Only emitted when the config carries a probe lane.
+            for (tag in laneAccounts) {
+                add(
+                    buildJsonObject {
+                        putJsonArray("inbound") { add(ProbeLane.INBOUND_TAG) }
+                        putJsonArray("auth_user") { add(tag) }
+                        put("outbound", tag)
+                    },
+                )
+            }
             add(
                 buildJsonObject {
                     put("protocol", "dns")

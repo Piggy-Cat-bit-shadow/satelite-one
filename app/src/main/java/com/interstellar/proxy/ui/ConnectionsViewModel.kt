@@ -171,7 +171,11 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
                         "",
                         0,
                     )
-                    page.items.map { c ->
+                    page.items.mapNotNull { c ->
+                        // The app's own latency probes ride the probe lane — never user traffic.
+                        if (com.interstellar.proxy.core.ProbeTraffic.isProbe(c.inbound, c.inboundType, c.rule)) {
+                            return@mapNotNull null
+                        }
                         ActiveConnection(
                             id = c.id,
                             domain = c.domain.ifBlank { c.destination },
