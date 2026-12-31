@@ -64,10 +64,10 @@ env:
   KOTLIN_VERSION: '2.4.10'
   KOTLIN_ARCHIVE: kotlin-compiler-2.4.10.zip
   KOTLIN_COMPILER_SHA256: '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d'
-  # 官方 Go 1.27.4 是正式构建工具链，与 android-ci 一致。version.properties 固定的
-  # 内核已包含 cronet-go b9f445d 的 Go 1.27 cgo-archive 修复，且 go.mod 声明
-  # toolchain go1.27.4；这里不得再声明第二份旧工具链。
-  GO_VERSION: '1.27.4'
+  # 官方 Go 1.27.5 是正式构建工具链，与 android-ci 一致。version.properties 固定的
+  # 内核 f434ca5 在 go.mod 声明 toolchain go1.27.5 并使用 Go 1.27.5 才认识的
+  # tlsdemote256ecc godebug；Go 1.27.4 会在加载 go.mod 时直接失败。
+  GO_VERSION: '1.27.5'
   # 与 android-ci 一致：GO_VERSION 是唯一工具链来源，禁止核心 go.mod 的
   # toolchain 行在 runner 上静默下载/切换 Go 版本。
   GOTOOLCHAIN: local
@@ -98,8 +98,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # 生成 release notes 需要历史与 tag, 那是 publish job 的事; 构建只要一份工作树。
-          fetch-depth: 1
+          # 恢复 tag 的身份门禁要核对失败 tag 与 bf05736 的严格祖先关系。
+          fetch-depth: 0
 
       # Make the app side of the evidence chain explicit instead of assumed. Actions
       # checks out github.sha, so this asserts the contract: a misconfigured runner or a
@@ -127,6 +127,16 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+
+      - name: Assert pinned Go toolchain
+        run: |
+          set -euo pipefail
+          ACTUAL_GO="$(go env GOVERSION)"
+          if [ "$ACTUAL_GO" != "go${GO_VERSION}" ]; then
+            echo "::error::go env GOVERSION=${ACTUAL_GO}, expected go${GO_VERSION}; refusing to build with a different toolchain"
+            exit 1
+          fi
+          echo "pinned Go toolchain verified: ${ACTUAL_GO}"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -230,7 +240,9 @@ jobs:
           path: |
             app/libs/libbox.aar
             app/libs/libbox.provenance
-          key: libbox-${{ env.CORE_REPO }}-${{ steps.core.outputs.sha }}
+          # Go 工具链也是 AAR 输入：版本变更必须使用新缓存条目，不能复用旧 Go
+          # 产出的 libbox.aar/provenance（即使内核 commit 相同）。
+          key: libbox-${{ env.CORE_REPO }}-go${{ env.GO_VERSION }}-${{ steps.core.outputs.sha }}
 
       # app/libs 只含 gitignored 的 libbox.aar, checkout 不会创建该目录
       - name: Ensure app/libs exists
@@ -341,6 +353,60 @@ jobs:
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
 
+      # 签名前身份门禁：普通发布只接受 v<versionName>；恢复发布只额外允许这一组
+      # 精确映射 v0.1.71-r1 -> versionName 0.1.71 / versionCode 81 / core f434。
+      # 任何其他后缀或不匹配都在读取签名 secret 之前失败。这里的 CORE_SHA 是已
+      # 解析的 version.properties coreCommit；恢复 tag 还须证明原始失败 tag 未被改写，
+      # 且新目标严格位于 bf05736 之后（checkout fetch-depth:0 提供祖先历史）。
+      - name: Verify release tag, version and pinned core before signing
+        if: startsWith(github.ref, 'refs/tags/') && inputs.dry_run != true
+        env:
+          CORE_SHA: ${{ steps.core.outputs.sha }}
+        run: |
+          set -euo pipefail
+          VERSION="$(grep '^versionName=' version.properties | cut -d= -f2 | tr -d ' \r')"
+          VERSION_CODE_VALUE="$(grep '^versionCode=' version.properties | cut -d= -f2 | tr -d ' \r')"
+          CORE_PIN="$(grep '^coreCommit=' version.properties | cut -d= -f2 | tr -d ' \r')"
+          TAG="${GITHUB_REF_NAME}"
+          RECOVERY_TAG="v0.1.71-r1"
+          RECOVERY_VERSION="0.1.71"
+          RECOVERY_VERSION_CODE="81"
+          RECOVERY_CORE_COMMIT="f434ca5fcc64a8498d889cedbd27cb9706102d91"
+          FAILED_TAG="v0.1.71"
+          FAILED_TAG_OBJECT="39457f7501679a39e396106bb0a791d1babb3885"
+          FAILED_TAG_COMMIT="bf05736b9488de89164adac91d486223a85d7022"
+          if [ "$CORE_SHA" != "$CORE_PIN" ]; then
+            echo "::error::resolved core ${CORE_SHA} differs from version.properties coreCommit ${CORE_PIN}"
+            exit 1
+          fi
+          if [ "$TAG" = "$RECOVERY_TAG" ]; then
+            if [ "$VERSION" != "$RECOVERY_VERSION" ] || [ "$VERSION_CODE_VALUE" != "$RECOVERY_VERSION_CODE" ] || [ "$CORE_PIN" != "$RECOVERY_CORE_COMMIT" ] || [ "$CORE_SHA" != "$RECOVERY_CORE_COMMIT" ]; then
+              echo "::error::${RECOVERY_TAG} is allowed only for versionName=${RECOVERY_VERSION}, versionCode=${RECOVERY_VERSION_CODE}, coreCommit=${RECOVERY_CORE_COMMIT}; got versionName=${VERSION} versionCode=${VERSION_CODE_VALUE} coreCommit=${CORE_PIN} resolvedCore=${CORE_SHA}"
+              exit 1
+            fi
+            ORIGINAL_OBJECT="$(git ls-remote origin "refs/tags/${FAILED_TAG}" | awk '{print $1}')"
+            ORIGINAL_PEELED="$(git ls-remote origin "refs/tags/${FAILED_TAG}^{}" | awk '{print $1}')"
+            if [ "$ORIGINAL_OBJECT" != "$FAILED_TAG_OBJECT" ] || [ "$ORIGINAL_PEELED" != "$FAILED_TAG_COMMIT" ]; then
+              echo "::error::original ${FAILED_TAG} must remain annotated object ${FAILED_TAG_OBJECT} peeling to ${FAILED_TAG_COMMIT}; got object=${ORIGINAL_OBJECT} peeled=${ORIGINAL_PEELED}"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$FAILED_TAG_COMMIT" "$GITHUB_SHA"; then
+              echo "::error::${TAG} target ${GITHUB_SHA} is not a descendant of failed ${FAILED_TAG} commit ${FAILED_TAG_COMMIT}"
+              exit 1
+            fi
+            AHEAD="$(git rev-list --count "${FAILED_TAG_COMMIT}..${GITHUB_SHA}")"
+            if [ "$AHEAD" -le 0 ]; then
+              echo "::error::${TAG} target ${GITHUB_SHA} must be a strict descendant of ${FAILED_TAG_COMMIT}"
+              exit 1
+            fi
+            echo "bounded recovery identity verified: ${TAG} -> version ${VERSION} (${VERSION_CODE_VALUE}), core ${CORE_SHA}, original ${FAILED_TAG} unchanged (${ORIGINAL_OBJECT} -> ${ORIGINAL_PEELED}), target ${AHEAD} commit(s) ahead"
+          elif [ "$TAG" = "v${VERSION}" ]; then
+            echo "standard release identity verified: ${TAG} -> version ${VERSION} (${VERSION_CODE_VALUE}), core ${CORE_SHA}"
+          else
+            echo "::error::unsupported release tag ${TAG} for versionName=${VERSION}; only v<versionName> is standard and the sole recovery mapping is v0.1.71-r1 for 0.1.71"
+            exit 1
+          fi
+
       # ---------------------------------------------------------------------
       # 签名材料: 只在这一个条件成立时可达 —— v* tag push 且 dry_run != true。
       # workflow_dispatch(默认 dry_run=true)与分支 push 都到不了这里: secrets 不会
@@ -393,16 +459,6 @@ jobs:
             fi
           done
           echo "no signing material present (interstellar.jks / signing.properties / keystore.properties all absent)"
-
-      - name: Verify tag matches version.properties
-        if: startsWith(github.ref, 'refs/tags/') && inputs.dry_run != true
-        run: |
-          VERSION=$(grep '^versionName=' version.properties | cut -d= -f2 | tr -d ' \r')
-          TAG="${GITHUB_REF_NAME#v}"
-          if [ "$VERSION" != "$TAG" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} 与 version.properties (versionName=${VERSION}) 不一致, 请先改 version.properties 再打对应 tag"
-            exit 1
-          fi
 
       # What each gate actually proves - they are NOT redundant and NOT interchangeable:
       #
@@ -785,18 +841,44 @@ jobs:
           # v0.1.0 - so `--sort=-v:refname` resolved v0.5.10 for a v0.1.1 tag and labelled the
           # notes "自 v0.5.10 以来" while actually listing the whole 0.1.x line. Distance, not
           # version order, is what "the release before this one" means.
-          PREV_TAG=""
-          BEST_DISTANCE=""
-          for candidate in $(git tag --list 'v*'); do
-            [ "$candidate" = "$TAG" ] && continue
-            git merge-base --is-ancestor "$candidate" "$TAG" 2>/dev/null || continue
-            distance=$(git rev-list --count "${candidate}..${TAG}")
-            [ "$distance" -gt 0 ] || continue
-            if [ -z "$BEST_DISTANCE" ] || [ "$distance" -lt "$BEST_DISTANCE" ]; then
-              BEST_DISTANCE="$distance"
-              PREV_TAG="$candidate"
+          #
+          # Explicit recovery mapping (never inferred by distance/version sort):
+          # v0.1.71 on bf05736 is a KNOWN FAILED tag (run 52959587609 produced no
+          # artifact and no public Release). v0.1.71-r1 must diff/note against the
+          # last SUCCESSFUL public release v0.1.70 and explain the original failure.
+          RECOVERY_NOTE=""
+          EXPECTED_BASELINE=""
+          case "$TAG" in
+            v0.1.71-r1)
+              EXPECTED_VERSION="$(grep '^versionName=' version.properties | cut -d= -f2 | tr -d ' \r')"
+              if [ "$EXPECTED_VERSION" != "0.1.71" ]; then
+                echo "::error::recovery notes mapping v0.1.71-r1 requires versionName 0.1.71, got ${EXPECTED_VERSION}"
+                exit 1
+              fi
+              EXPECTED_BASELINE="v0.1.70"
+              RECOVERY_NOTE="> **恢复发布说明：** 原始 v0.1.71 发布 run 52959587609 在生成任何产物前，因固定的 Go 1.27.4 工具链无法解析内核 Go 1.27.5 的 godebug 设置而失败，未生成 APK 或公开 Release。本次 v0.1.71-r1 恢复发布使用 Go 1.27.5，并以最近成功公开的 v0.1.70 作为以下变更基线。"
+              ;;
+          esac
+          if [ -n "$EXPECTED_BASELINE" ]; then
+            if ! git rev-parse -q --verify "refs/tags/${EXPECTED_BASELINE}" >/dev/null || ! git merge-base --is-ancestor "$EXPECTED_BASELINE" "$TAG"; then
+              echo "::error::explicit recovery baseline ${EXPECTED_BASELINE} is missing or not an ancestor of ${TAG}"
+              exit 1
             fi
-          done
+            PREV_TAG="$EXPECTED_BASELINE"
+          else
+            PREV_TAG=""
+            BEST_DISTANCE=""
+            for candidate in $(git tag --list 'v*'); do
+              [ "$candidate" = "$TAG" ] && continue
+              git merge-base --is-ancestor "$candidate" "$TAG" 2>/dev/null || continue
+              distance=$(git rev-list --count "${candidate}..${TAG}")
+              [ "$distance" -gt 0 ] || continue
+              if [ -z "$BEST_DISTANCE" ] || [ "$distance" -lt "$BEST_DISTANCE" ]; then
+                BEST_DISTANCE="$distance"
+                PREV_TAG="$candidate"
+              fi
+            done
+          fi
           RANGE="${PREV_TAG:+${PREV_TAG}..}${TAG}"
           SUMMARY_COMMIT=$(git log --format=%H -1 "$RANGE" -- version.properties 2>/dev/null || true)
           [ -n "$SUMMARY_COMMIT" ] || SUMMARY_COMMIT="$TAG"
@@ -813,6 +895,10 @@ jobs:
             # "app commit: `unknown`". Fall back to GITHUB_SHA exactly as build-info.json and the
             # bundle verifier already do; in a tag run that IS the commit being released.
             echo "- app commit: \`${APP_COMMIT_FULL:-$GITHUB_SHA}\`"
+            if [ -n "$RECOVERY_NOTE" ]; then
+              echo
+              echo "$RECOVERY_NOTE"
+            fi
             echo
             echo "## 更新摘要"
             echo

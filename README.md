@@ -152,7 +152,7 @@ python3 <app>/.github/scripts/check_core_provenance.py \
 
 | 项目 | 版本 |
 |---|---|
-| Go | `go.mod` 的 `toolchain` 版本（当前 1.27.4） |
+| Go | 内核 `go.mod` 的 `toolchain` 版本（当前 **1.27.5**；与两个 CI workflow 的 `GO_VERSION` 一致，构建前校验实际 `go env GOVERSION`） |
 | JDK | **openjdk 17**（`checkJavaVersion()` 硬性校验） |
 | Android NDK | `28.0.13004108`（`findNDK()` 固定） |
 | Kotlin 编译器 | `2.4.10`（`kotlin-compiler-2.4.10.zip`，SHA-256 `473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d`） |

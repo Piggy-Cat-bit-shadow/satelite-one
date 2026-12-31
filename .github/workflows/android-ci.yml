@@ -40,7 +40,7 @@ on:
         default: ''
       # 诊断输入（默认留空，不影响产品构建）：把核心 checkout 里的 28 条
       # cronet-go/lib/* replace 临时指向给定的 go 分支 pseudo-version，用来验证
-      # Go 1.27.4 下 cronet cgo 链接修复，而不需要先改主仓 go.mod。
+      # Go 1.27.5 下 cronet cgo 链接修复，而不需要先改主仓 go.mod。
       cronet_lib_version:
         description: 'diagnostic only: override cronet-go lib/* replaces (go-branch pseudo-version)'
         required: false
@@ -74,9 +74,9 @@ env:
     linux_mipsle linux_mipsle_musl linux_riscv64 linux_riscv64_musl
     tvos_amd64_simulator tvos_arm64 tvos_arm64_simulator
     windows_amd64 windows_arm64
-  # 官方 Go 1.27.4 是本次升级的目标工具链。build_libbox 要求 CI 的 Go 版本
-  # 不低于内核 go.mod 的 go 指令；1.27.4 满足该要求，并且是正式构建版本。
-  GO_VERSION: '1.27.4'
+  # 官方 Go 1.27.5 是与内核 go.mod 对齐的正式构建工具链；内核 f434ca5 声明
+  # toolchain go1.27.5，且 Go1.27.5-only godebug 在 1.27.4 下解析失败。
+  GO_VERSION: '1.27.5'
 
 jobs:
   build:
@@ -97,6 +97,16 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+
+      - name: Assert pinned Go toolchain
+        run: |
+          set -euo pipefail
+          ACTUAL_GO="$(go env GOVERSION)"
+          if [ "$ACTUAL_GO" != "go${GO_VERSION}" ]; then
+            echo "::error::go env GOVERSION=${ACTUAL_GO}, expected go${GO_VERSION}; refusing to build with a different toolchain"
+            exit 1
+          fi
+          echo "pinned Go toolchain verified: ${ACTUAL_GO}"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -154,7 +164,8 @@ jobs:
           # The diagnostic cronet override is part of the key too: otherwise a probe
           # could restore an AAR built with different lib modules while its marker says
           # the new version.
-          key: libbox-${{ env.CORE_REPO }}-${{ env.CORE_BRANCH }}-${{ steps.core.outputs.sha }}-${{ inputs.cronet_lib_version || 'pinned' }}
+          # Go 工具链版本也在 key 中：升级工具链不得命中旧 Go 产出的 AAR。
+          key: libbox-${{ env.CORE_REPO }}-${{ env.CORE_BRANCH }}-go${{ env.GO_VERSION }}-${{ steps.core.outputs.sha }}-${{ inputs.cronet_lib_version || 'pinned' }}
 
       # app/libs 只含 gitignore 的 libbox.aar，checkout 不会创建该目录
       - name: Ensure app/libs exists
